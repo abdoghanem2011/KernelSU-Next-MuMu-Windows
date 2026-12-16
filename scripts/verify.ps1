@@ -52,7 +52,7 @@ runcon u:r:untrusted_app:s0:c512,c768 /data/adb/ksu/bin/busybox setuidgid 10123 
   echo "APP_STATFS_SYSTEM=0x$ST"
   test "$SE" = "1"
   test "$ST" = "ef53"
-  for p in /system/etc/ksu-emulator /system/bin/powerbtnd.real /proc/susfs_path /sys/module/kernelsu /sys/module/susfs_guard_lkm; do
+  for p in /system/etc/ksu-emulator /system/etc/init/ksu-emulator.rc /system/bin/powerbtnd.real /proc/susfs_path /sys/module/kernelsu /sys/module/susfs_guard_lkm; do
       if ls -d "$p" >/dev/null 2>&1; then
           echo "FAIL: visible path $p"
           exit 1

@@ -1007,7 +1007,7 @@ edit("susfs_supercall.c",
 \tpayload = (void __user *)susfs_sys_arg(regs, 3);""")
 edit("susfs_supercall.c",
      "\t.nr = __NR_reboot,\n\t.nr_compat = 0,\n\t.name = \"supercall/reboot\",\n\t.sym = \"__arm64_sys_reboot\",",
-     "\t.nr = __NR_reboot,\n\t.nr_compat = 88,\n\t.name = \"supercall/reboot\",\n\t.sym = \"__x64_sys_reboot\",")
+     "\t.nr = __NR_reboot,\n\t.nr_compat = 0,\n\t.name = \"supercall/reboot\",\n\t.sym = \"__x64_sys_reboot\",")
 edit("susfs_supercall.c",
      """\tstruct pt_regs *real_regs = (struct pt_regs *)regs->regs[0];
 \tint magic1, magic2;

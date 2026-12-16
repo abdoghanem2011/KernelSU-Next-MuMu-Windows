@@ -9,6 +9,8 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not $OutDir) { $OutDir = Join-Path $RepoRoot "out" }
 if (-not $DistDir) { $DistDir = Join-Path $RepoRoot "dist" }
+$OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
+$DistDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DistDir)
 
 $Stage = Join-Path $DistDir "KernelSU-Next-MuMu-Windows-$Version"
 $Bundle = Join-Path $Stage "bundle"
@@ -24,7 +26,7 @@ $Map = @{
     "KernelSU_Next.apk"           = "KernelSU_Next.apk"
     "kernel.kpatch"               = "kernel.kpatch"
     "boot.sh"                     = "boot.sh"
-    "powerbtnd_wrap.sh"           = "powerbtnd_wrap.sh"
+    "ksu-emulator.rc"             = "ksu-emulator.rc"
 }
 foreach ($k in $Map.Keys) {
     $src = Join-Path $OutDir $k

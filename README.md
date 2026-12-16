@@ -6,15 +6,15 @@ Port of **KernelSU Next (`v3.4.2` / `33355`)** + **SUSFS (`v2.3.0`)** with steal
 
 ## Features
 
-- **Real KernelSU Next (`v3.4.2` / `33355`, `LKM`):** Replaces MuMu's built-in KernelSU (`v3.2.5`) stub with late-loaded `kernelsu.ko` (`x86_64` syscall table dispatcher).
+- **Real KernelSU Next (`v3.4.2` / `33355`, `LKM`):** Replaces MuMu's built-in KernelSU (`v3.2.5`) stub with late-loaded `kernelsu.ko` hooking both 64-bit (`x64_sys_call`) and 32-bit (`ia32_sys_call`) syscall dispatchers so both 64-bit and 32-bit Zygisk/root clients work cleanly.
 - **SUSFS (`v2.3.0` + `ksu_susfs`):** Full `x86_64` port of `susfs_guard_lkm.ko` + static `ksu_susfs` client with `kernelsu:`-qualified `ksu_uid_should_umount` and `__ksu_is_allow_uid_for_current` gate resolution (bypassing dead built-in `vmlinux` symbols).
 - **Stealth & Hardening:**
   - Restricts `KSU_INSTALL_MAGIC` supercalls, `KSU_IOCTL_GET_INFO*`, and `KSU_IOCTL_CHECK_SAFEMODE` to root, KernelSU Manager, or granted `su` UIDs (`manager_root_or_su`).
-  - Hooks `__NR_reboot` via `sys_call_table` instead of registering a `__x64_sys_reboot` kprobe.
+  - Hooks 64-bit `__NR_reboot` (`sys_call_table[169]`) and 32-bit `__NR_ia32_reboot` (`ia32_sys_call_table[88]`) directly via the syscall tables instead of registering a `__x64_sys_reboot` kprobe.
   - Strips ` (build-user@build-host)` from `/proc/version` (`vmlinux`) so zero `@` mentions appear in kernel identity strings, and aligns the kernel build timestamp (`Tue Apr 15 09:14:22 UTC 2025`) prior to the ROM security patch (`2025-05-05`).
   - Enables `selinux_hide` (`ID=4`), hooks `sel_enforce_ops->read` so unmounted app UIDs read `/sys/fs/selinux/enforce` as `1`, and enforces AOSP SELinux `netlink_send` denials (`-EACCES`) on `RTM_GETLINK` / `RTM_GETNEIGH` / `RTM_GETNEIGHTBL` for unmounted apps (`untrusted_app`).
   - Spoofs `/system` `overlayfs` (`0x794c7630`) to `ext4` (`0xef53`) via `mumu_overlay` and rewrites `/system` overlay entries in `/proc/mounts` (`show_vfsmnt`) and `/proc/self/mountinfo` (`show_mountinfo`) as read-only `/dev/block/sda6` `ext4` for non-root apps.
-  - Boots with `norc=1` (no `allow_shell=1`), `shell_su_adb_only=1` (`ID=6`), `hide_modules=susfs_guard_lkm,kernelsu`, and `sus_path` rules on helper paths.
+  - Boots with `norc=1` (no `allow_shell=1`), `shell_su_adb_only=1` (`ID=6`), `hide_modules=susfs_guard_lkm,kernelsu`, synchronous `on post-fs-data` execution via `/system/etc/init/ksu-emulator.rc`, `chmod 0755` on module shell scripts, and `sus_path` rules on helper paths.
 
 ---
 
@@ -36,7 +36,7 @@ End users on a supported MuMuPlayer Android 15 instance (`6.1.90-perf+`) **do no
    - Checks `x86_64` architecture, `/proc/version`, and `/dev/block/sda3` kernel hash.
    - Saves an automatic backup of stock `sda3:/kernel` to `backups\instance-0\kernel.stock`.
    - Applies `kernel.kpatch` purely in PowerShell (`.NET` `GZipStream`), verifying the patched SHA-256 before flashing `/dev/block/sda3`.
-   - Pushes `kernelsu.ko`, `susfs_guard_lkm.ko`, `ksu_susfs`, `dusk` (`ksud`), `boot.sh`, `powerbtnd` wrapper, and KernelSU-Next Manager APK.
+   - Pushes `kernelsu.ko`, `susfs_guard_lkm.ko`, `ksu_susfs`, `dusk` (`ksud`), `boot.sh`, `/system/etc/init/ksu-emulator.rc` (cleaning up any legacy `powerbtnd.real` wrapper and removing `/system/etc/user_app/KernelSU.apk` so MuMu does not reinstall its stock manager APK on reboot), and installs `KernelSU_Next.apk`.
    - Cold-restarts the VM via `MuMuManager.exe`.
 3. Verify the installation and app-level stealth:
    ```powershell
@@ -48,7 +48,7 @@ End users on a supported MuMuPlayer Android 15 instance (`6.1.90-perf+`) **do no
 ```powershell
 .\scripts\uninstall.ps1 -Instance 0
 ```
-Restores the backed-up `kernel.stock` to `/dev/block/sda3`, restores `/system/bin/powerbtnd.real` to `/system/bin/powerbtnd`, removes installed files, and restarts the VM.
+Restores the backed-up `kernel.stock` to `/dev/block/sda3`, removes `/system/etc/init/ksu-emulator.rc` and installed files (restoring legacy `/system/bin/powerbtnd.real` if present), and restarts the VM.
 
 ---
 

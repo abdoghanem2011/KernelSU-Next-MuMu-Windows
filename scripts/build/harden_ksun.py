@@ -97,12 +97,93 @@ def apply_hardening(ksun: Path):
     },""",
     )
 
-    # 2. Gate KSU_INSTALL_MAGIC on manager_root_or_su and replace __x64_sys_reboot kprobe with sys_call_table hook
+    # 2. Gate KSU_INSTALL_MAGIC on manager_root_or_su and hook both x64 and ia32 reboot syscalls cleanly
+    edit(
+        ksun,
+        "hook/syscall_hook.h",
+        "extern syscall_fn_t *ksu_syscall_table;",
+        "extern syscall_fn_t *ksu_syscall_table;\n#if defined(__x86_64__)\nextern syscall_fn_t *ksu_ia32_syscall_table;\n#endif",
+    )
+
+    edit(
+        ksun,
+        "hook/x86_64/syscall_hook.c",
+        "sys_call_ptr_t *ksu_syscall_table = NULL;",
+        "sys_call_ptr_t *ksu_syscall_table = NULL;\nsys_call_ptr_t *ksu_ia32_syscall_table = NULL;",
+    )
+
+    edit(
+        ksun,
+        "hook/x86_64/syscall_hook.c",
+        """static long my_x64_sys_call(const struct pt_regs *regs, unsigned int nr)
+{
+    return ksu_syscall_table[nr](regs);
+}""",
+        """static long my_x64_sys_call(const struct pt_regs *regs, unsigned int nr)
+{
+    return ksu_syscall_table[nr](regs);
+}
+
+static void *ia32_sys_call_patch_addr;
+static char ia32_sys_call_patch_orig_insn[14];
+
+static long my_ia32_sys_call(const struct pt_regs *regs, unsigned int nr)
+{
+    return ksu_ia32_syscall_table[nr](regs);
+}""",
+    )
+
+    edit(
+        ksun,
+        "hook/x86_64/syscall_hook.c",
+        "    ksu_syscall_table = (sys_call_ptr_t *)ksu_resolve_symbol_for_functable_hook(\"sys_call_table\");\n    pr_info(\"sys_call_table=0x%lx\\n\", (unsigned long)ksu_syscall_table);",
+        "    ksu_syscall_table = (sys_call_ptr_t *)ksu_resolve_symbol_for_functable_hook(\"sys_call_table\");\n"
+        "    pr_info(\"sys_call_table=0x%lx\\n\", (unsigned long)ksu_syscall_table);\n"
+        "    ksu_ia32_syscall_table = (sys_call_ptr_t *)ksu_resolve_symbol_for_functable_hook(\"ia32_sys_call_table\");\n"
+        "    pr_info(\"ia32_sys_call_table=0x%lx\\n\", (unsigned long)ksu_ia32_syscall_table);",
+    )
+
+    edit(
+        ksun,
+        "hook/x86_64/syscall_hook.c",
+        "    patch_abs_jump(\"x64_sys_call\", &x64_sys_call_patch_addr, my_x64_sys_call, x64_sys_call_patch_orig_insn);",
+        "    patch_abs_jump(\"x64_sys_call\", &x64_sys_call_patch_addr, my_x64_sys_call, x64_sys_call_patch_orig_insn);\n"
+        "    if (ksu_ia32_syscall_table) {\n"
+        "        patch_abs_jump(\"ia32_sys_call\", &ia32_sys_call_patch_addr, my_ia32_sys_call, ia32_sys_call_patch_orig_insn);\n"
+        "    }",
+    )
+
+    edit(
+        ksun,
+        "hook/x86_64/syscall_hook.c",
+        """    if (x64_sys_call_patch_addr) {
+        ret = ksu_patch_text((void *)x64_sys_call_patch_addr, x64_sys_call_patch_orig_insn,
+                             sizeof(x64_sys_call_patch_orig_insn), KSU_PATCH_TEXT_FLUSH_ICACHE);
+        if (ret) {
+            pr_err("restore x64_sys_call err: %d\\n", ret);
+        }
+    }""",
+        """    if (x64_sys_call_patch_addr) {
+        ret = ksu_patch_text((void *)x64_sys_call_patch_addr, x64_sys_call_patch_orig_insn,
+                             sizeof(x64_sys_call_patch_orig_insn), KSU_PATCH_TEXT_FLUSH_ICACHE);
+        if (ret) {
+            pr_err("restore x64_sys_call err: %d\\n", ret);
+        }
+    }
+    if (ia32_sys_call_patch_addr) {
+        ret = ksu_patch_text((void *)ia32_sys_call_patch_addr, ia32_sys_call_patch_orig_insn,
+                             sizeof(ia32_sys_call_patch_orig_insn), KSU_PATCH_TEXT_FLUSH_ICACHE);
+        if (ret) {
+            pr_err("restore ia32_sys_call err: %d\\n", ret);
+        }
+    }""",
+    )
+
     edit(
         ksun,
         "supercall/supercall.c",
         '#include "manager/manager_identity.h"',
-        '#include "manager/manager_identity.h"\n#include "policy/allowlist.h"\n#if defined(__x86_64__)\n#include "hook/syscall_hook.h"\n#include <asm/unistd.h>\n#endif',
+        '#include "manager/manager_identity.h"\n#include "policy/allowlist.h"\n#if defined(__x86_64__)\n#include "hook/syscall_hook.h"\n#include "hook/patch_memory.h"\n#include <asm/unistd.h>\n#endif',
     )
 
     edit(
@@ -158,8 +239,15 @@ def apply_hardening(ksun: Path):
     edit(
         ksun,
         "supercall/supercall.c",
-        "static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)\n{\n    struct pt_regs *real_regs = PT_REAL_REGS(regs);",
-        "static int handle_reboot_supercall(struct pt_regs *real_regs)\n{",
+        """static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    struct pt_regs *real_regs = PT_REAL_REGS(regs);
+    int magic1 = (int)PT_REGS_SYSCALL_PARM1(real_regs);
+    int magic2 = (int)PT_REGS_PARM2(real_regs);
+    unsigned int cmd = (unsigned int)PT_REGS_PARM3(real_regs);
+    unsigned long arg4 = (unsigned long)PT_REGS_SYSCALL_PARM4(real_regs);""",
+        """static int handle_reboot_args(int magic1, int magic2, unsigned int cmd, unsigned long arg4)
+{""",
     )
 
     edit(
@@ -190,30 +278,55 @@ void __exit ksu_supercalls_exit(void)
     ksu_supercall_cleanup_state();
 }""",
         """#if defined(__x86_64__)
+#define KSU_IA32_NR_REBOOT 88
 static syscall_fn_t ksu_reboot_orig;
+static syscall_fn_t ksu_ia32_reboot_orig;
 
 static long __nocfi ksu_reboot_wrapper(const struct pt_regs *regs)
 {
-    handle_reboot_supercall((struct pt_regs *)regs);
+    handle_reboot_args((int)PT_REGS_SYSCALL_PARM1(regs), (int)PT_REGS_PARM2(regs),
+                       (unsigned int)PT_REGS_PARM3(regs), (unsigned long)PT_REGS_SYSCALL_PARM4(regs));
     return ksu_reboot_orig ? ksu_reboot_orig(regs) : -ENOSYS;
+}
+
+static long __nocfi ksu_ia32_reboot_wrapper(const struct pt_regs *regs)
+{
+    handle_reboot_args((int)(u32)regs->bx, (int)(u32)regs->cx,
+                       (unsigned int)(u32)regs->dx, (unsigned long)(u32)regs->si);
+    return ksu_ia32_reboot_orig ? ksu_ia32_reboot_orig(regs) : -ENOSYS;
 }
 
 void __init ksu_supercalls_init(void)
 {
     ksu_supercall_dump_commands();
     ksu_syscall_table_hook(__NR_reboot, ksu_reboot_wrapper, &ksu_reboot_orig);
+    if (ksu_ia32_syscall_table) {
+        syscall_fn_t fn32 = ksu_ia32_reboot_wrapper;
+        ksu_ia32_reboot_orig = READ_ONCE(ksu_ia32_syscall_table[KSU_IA32_NR_REBOOT]);
+        if (ksu_patch_text(&ksu_ia32_syscall_table[KSU_IA32_NR_REBOOT], &fn32, sizeof(fn32), KSU_PATCH_TEXT_FLUSH_DCACHE) == 0) {
+            pr_info("ia32 reboot hooked via ia32_sys_call_table[%d]\\n", KSU_IA32_NR_REBOOT);
+        } else {
+            ksu_ia32_reboot_orig = NULL;
+        }
+    }
     pr_info("reboot hooked via sys_call_table (no kprobe)\\n");
 }
 
 void __exit ksu_supercalls_exit(void)
 {
+    if (ksu_ia32_syscall_table && ksu_ia32_reboot_orig) {
+        ksu_patch_text(&ksu_ia32_syscall_table[KSU_IA32_NR_REBOOT], &ksu_ia32_reboot_orig, sizeof(ksu_ia32_reboot_orig), KSU_PATCH_TEXT_FLUSH_DCACHE);
+        ksu_ia32_reboot_orig = NULL;
+    }
     ksu_syscall_table_unhook(__NR_reboot);
     ksu_supercall_cleanup_state();
 }
 #else
 static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
 {
-    return handle_reboot_supercall(PT_REAL_REGS(regs));
+    struct pt_regs *real_regs = PT_REAL_REGS(regs);
+    return handle_reboot_args((int)PT_REGS_SYSCALL_PARM1(real_regs), (int)PT_REGS_PARM2(real_regs),
+                              (unsigned int)PT_REGS_PARM3(real_regs), (unsigned long)PT_REGS_SYSCALL_PARM4(real_regs));
 }
 
 static struct kprobe reboot_kp = {

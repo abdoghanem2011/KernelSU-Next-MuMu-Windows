@@ -117,7 +117,7 @@ cp "$DL_DIR/ksud-x86_64-linux-android" "$OUT_DIR/ksud"
 chmod +x "$OUT_DIR/ksud"
 cp "$DL_DIR/KernelSU_Next_${KSUN_TAG}_33355-release.apk" "$OUT_DIR/KernelSU_Next.apk"
 cp "$REPO_ROOT/payload/boot.sh" "$OUT_DIR/boot.sh"
-cp "$REPO_ROOT/payload/powerbtnd_wrap.sh" "$OUT_DIR/powerbtnd_wrap.sh"
+cp "$REPO_ROOT/payload/ksu-emulator.rc" "$OUT_DIR/ksu-emulator.rc"
 
 echo "Build complete. Outputs in $OUT_DIR"
 ls -lh "$OUT_DIR"

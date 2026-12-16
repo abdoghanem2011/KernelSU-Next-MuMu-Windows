@@ -45,8 +45,9 @@ if [ -f /system/bin/powerbtnd.real ]; then
 fi
 
 rm -rf /system/etc/ksu-emulator /data/adb/ksu-emulator /data/adb/ksu
-rm -f /system/xbin/dusk /system/xbin/ksu_susfs /system/etc/user_app/KernelSU.apk /data/adb/ksud /data/local/tmp/kernel.stock
+rm -f /system/etc/init/ksu-emulator.rc /system/xbin/dusk /system/xbin/ksu_susfs /system/etc/user_app/KernelSU.apk /data/adb/ksud /data/local/tmp/kernel.stock
 pm uninstall me.weishu.kernelsu >/dev/null 2>&1 || true
+pm uninstall com.rifsxd.ksunext >/dev/null 2>&1 || true
 sync
 '@ | Out-Null
 

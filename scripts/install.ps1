@@ -18,7 +18,7 @@ if (-not $BackupDir) {
 }
 New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
 
-$RequiredFiles = @("kernelsu.ko", "susfs_guard_lkm.ko", "ksu_susfs", "ksud", "boot.sh", "powerbtnd_wrap.sh", "KernelSU_Next.apk")
+$RequiredFiles = @("kernelsu.ko", "susfs_guard_lkm.ko", "ksu_susfs", "ksud", "boot.sh", "ksu-emulator.rc", "KernelSU_Next.apk")
 foreach ($f in $RequiredFiles) {
     $fp = Join-Path $BundlePath $f
     if (-not (Test-Path $fp)) { throw "Missing bundle file: $fp" }
@@ -110,17 +110,17 @@ try {
     & $Adb -s $Dev push (Join-Path $BundlePath "ksu_susfs") /data/local/tmp/ksu_susfs | Out-Null
     & $Adb -s $Dev push (Join-Path $BundlePath "ksud") /data/local/tmp/ksud | Out-Null
     & $Adb -s $Dev push (Join-Path $BundlePath "boot.sh") /data/local/tmp/boot.sh | Out-Null
-    & $Adb -s $Dev push (Join-Path $BundlePath "powerbtnd_wrap.sh") /data/local/tmp/powerbtnd_wrap.sh | Out-Null
+    & $Adb -s $Dev push (Join-Path $BundlePath "ksu-emulator.rc") /data/local/tmp/ksu-emulator.rc | Out-Null
     & $Adb -s $Dev push (Join-Path $BundlePath "KernelSU_Next.apk") /data/local/tmp/ksun.apk | Out-Null
     if ($NeedFlashKernel) {
         & $Adb -s $Dev push $LocalPatchedKernel /data/local/tmp/kernel.patched | Out-Null
     }
 
-    Write-Host "[4/5] Staging system files, boot wrapper, and Manager..."
+    Write-Host "[4/5] Staging system files, init trigger, and Manager..."
     $StageScript = @"
 set -eu
 mount -o rw,remount / 2>/dev/null || mount -o rw,remount /system 2>/dev/null || true
-mkdir -p /system/etc/ksu-emulator /system/xbin /system/etc/user_app /data/adb/ksu/bin
+mkdir -p /system/etc/ksu-emulator /system/etc/init /system/xbin /data/adb/ksu/bin
 
 cp /data/local/tmp/kernelsu.ko /system/etc/ksu-emulator/kernelsu.ko
 cp /data/local/tmp/susfs_guard_lkm.ko /system/etc/ksu-emulator/susfs_guard_lkm.ko
@@ -128,19 +128,18 @@ cp /data/local/tmp/ksu_susfs /system/etc/ksu-emulator/ksu_susfs
 cp /data/local/tmp/ksu_susfs /system/xbin/ksu_susfs
 cp /data/local/tmp/ksu_susfs /data/adb/ksu/bin/ksu_susfs
 cp /data/local/tmp/boot.sh /system/etc/ksu-emulator/boot.sh
+cp /data/local/tmp/ksu-emulator.rc /system/etc/init/ksu-emulator.rc
 cp /data/local/tmp/ksud /system/xbin/dusk
 cp /data/local/tmp/ksud /data/adb/ksud
-cp /data/local/tmp/ksun.apk /system/etc/user_app/KernelSU.apk
 
-if [ ! -f /system/bin/powerbtnd.real ]; then
-    cp /system/bin/powerbtnd /system/bin/powerbtnd.real
-    chmod 0755 /system/bin/powerbtnd.real
+if [ -f /system/bin/powerbtnd.real ]; then
+    rm -f /system/bin/powerbtnd
+    mv /system/bin/powerbtnd.real /system/bin/powerbtnd
+    chmod 0755 /system/bin/powerbtnd
 fi
-rm -f /system/bin/powerbtnd
-cp /data/local/tmp/powerbtnd_wrap.sh /system/bin/powerbtnd
-chmod 0755 /system/bin/powerbtnd
+rm -f /system/etc/user_app/KernelSU.apk
 
-chmod 0644 /system/etc/ksu-emulator/kernelsu.ko /system/etc/ksu-emulator/susfs_guard_lkm.ko /system/etc/user_app/KernelSU.apk
+chmod 0644 /system/etc/ksu-emulator/kernelsu.ko /system/etc/ksu-emulator/susfs_guard_lkm.ko /system/etc/init/ksu-emulator.rc
 chmod 0755 /system/etc/ksu-emulator/boot.sh /system/etc/ksu-emulator/ksu_susfs /system/xbin/ksu_susfs /data/adb/ksu/bin/ksu_susfs /system/xbin/dusk /data/adb/ksud
 
 pm install -r /data/local/tmp/ksun.apk >/dev/null 2>&1 || true
@@ -157,7 +156,7 @@ if [ -f /data/local/tmp/kernel.patched ]; then
     rmdir /data/local/tmp/sda3_mnt
 fi
 
-rm -f /data/local/tmp/kernelsu.ko /data/local/tmp/susfs_guard_lkm.ko /data/local/tmp/ksu_susfs /data/local/tmp/ksud /data/local/tmp/boot.sh /data/local/tmp/powerbtnd_wrap.sh /data/local/tmp/ksun.apk /data/local/tmp/kernel.patched
+rm -f /data/local/tmp/kernelsu.ko /data/local/tmp/susfs_guard_lkm.ko /data/local/tmp/ksu_susfs /data/local/tmp/ksud /data/local/tmp/boot.sh /data/local/tmp/ksu-emulator.rc /data/local/tmp/ksun.apk /data/local/tmp/kernel.patched
 sync
 "@
     Invoke-AdbRootScript -Adb $Adb -Device $Dev -Script $StageScript | Out-Null

@@ -1,0 +1,2 @@
+on post-fs-data
+    exec -- /system/bin/sh /system/etc/ksu-emulator/boot.sh

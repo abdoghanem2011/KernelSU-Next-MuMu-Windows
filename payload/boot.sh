@@ -41,22 +41,27 @@ if [ -x /data/adb/ksu/bin/ksu_susfs ]; then
     /data/adb/ksu/bin/ksu_susfs enable_avc_log_spoofing 1 || true
     /data/adb/ksu/bin/ksu_susfs hide_sus_mnts_for_non_su_procs 1 || true
     /data/adb/ksu/bin/ksu_susfs add_sus_path /system/etc/ksu-emulator || true
+    /data/adb/ksu/bin/ksu_susfs add_sus_path /system/etc/init/ksu-emulator.rc || true
     /data/adb/ksu/bin/ksu_susfs add_sus_path /system/xbin/dusk || true
     /data/adb/ksu/bin/ksu_susfs add_sus_path /system/xbin/ksu_susfs || true
-    /data/adb/ksu/bin/ksu_susfs add_sus_path /system/bin/powerbtnd.real || true
 fi
+chmod 0755 /data/adb/modules/*/*.sh 2>/dev/null || true
 /data/adb/ksud debug version || true
 /data/adb/ksud post-fs-data || true
-/data/adb/ksud services || true
 setprop sys.ksu_emulator.ready 1
-echo "KernelSU-Next + SUSFS ready (waiting boot_completed)"
-i=0
-while [ "$i" -lt 120 ]; do
-    if [ "$(getprop sys.boot_completed)" = "1" ]; then
-        /data/adb/ksud boot-completed || true
-        echo "boot-completed done"
-        break
-    fi
-    i=$((i + 1))
-    sleep 1
-done
+echo "KernelSU-Next + SUSFS post-fs-data done (starting background services watcher)"
+(
+    exec >>/data/adb/ksu-emulator/boot.log 2>&1
+    /data/adb/ksud services || true
+    echo "services done"
+    j=0
+    while [ "$j" -lt 120 ]; do
+        if [ "$(getprop sys.boot_completed)" = "1" ]; then
+            /data/adb/ksud boot-completed || true
+            echo "boot-completed done"
+            break
+        fi
+        j=$((j + 1))
+        sleep 1
+    done
+) >/dev/null 2>&1 &
