@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""Apply x86_64 stealth hardening patches to KernelSU-Next kernel sources."""
+
+import argparse
+from pathlib import Path
+
+
+def edit(root: Path, rel: str, old: str, new: str):
+    p = root / rel
+    txt = p.read_text(encoding="utf-8")
+    if new in txt:
+        return
+    if old not in txt:
+        raise RuntimeError(f"Pattern not found in {rel}:\n{old}")
+    p.write_text(txt.replace(old, new, 1), encoding="utf-8")
+
+
+def apply_hardening(ksun: Path):
+    # 0. Keep MuMu permissive upperdir usable and set fallback version metadata when built outside git
+    edit(
+        ksun,
+        "core/init.c",
+        """\t\tif (!getenforce()) {
+\t\t\tpr_info("Permissive SELinux, enforcing\\n");
+\t\t\tsetenforce(true);
+\t\t}""",
+        "\t\t/* MuMuPlayer keeps Permissive SELinux for unlabeled overlay upperdir; apps see Enforcing via selinux_hide */",
+    )
+
+    kbuild_path = ksun / "Kbuild"
+    kb = kbuild_path.read_text(encoding="utf-8")
+    kb = kb.replace("KSU_VERSION_FALLBACK := 1", "KSU_VERSION_FALLBACK := 33355")
+    kb = kb.replace("KSU_VERSION_TAG_FALLBACK := v0.0.1", "KSU_VERSION_TAG_FALLBACK := v3.4.2")
+    if "X86_FEATURE_INDIRECT_SAFE=0x33" not in kb:
+        kb += "\nccflags-y += -I$(src)/.. -DX86_FEATURE_INDIRECT_SAFE=0x33\n"
+    kbuild_path.write_text(kb, encoding="utf-8")
+
+    # 1. Restrict KSU_IOCTL_GET_INFO*, CHECK_SAFEMODE, and KSU_INSTALL_MAGIC to root/manager/su
+    edit(
+        ksun,
+        "supercall/internal.h",
+        "bool allowed_for_su(void);",
+        "bool allowed_for_su(void);\nbool manager_root_or_su(void);",
+    )
+
+    edit(
+        ksun,
+        "supercall/perm.c",
+        "bool allowed_for_su(void)\n{\n    return is_manager() || ksu_is_allow_uid_for_current(current_uid().val);\n}",
+        "bool allowed_for_su(void)\n{\n    return is_manager() || ksu_is_allow_uid_for_current(current_uid().val);\n}\n\n"
+        "bool manager_root_or_su(void)\n{\n    return current_uid().val == 0 || is_manager() || ksu_is_allow_uid_for_current(current_uid().val);\n}",
+    )
+
+    edit(
+        ksun,
+        "supercall/dispatch.c",
+        """    {
+        .cmd = KSU_IOCTL_GET_INFO,
+        .name = "GET_INFO",
+        .handler = do_get_info,
+        .perm_check = always_allow
+    },
+    {
+        .cmd = KSU_IOCTL_GET_INFO_LEGACY,
+        .name = "GET_INFO_LEGACY",
+        .handler = do_get_info_legacy,
+        .perm_check = always_allow
+    },""",
+        """    {
+        .cmd = KSU_IOCTL_GET_INFO,
+        .name = "GET_INFO",
+        .handler = do_get_info,
+        .perm_check = manager_root_or_su
+    },
+    {
+        .cmd = KSU_IOCTL_GET_INFO_LEGACY,
+        .name = "GET_INFO_LEGACY",
+        .handler = do_get_info_legacy,
+        .perm_check = manager_root_or_su
+    },""",
+    )
+
+    edit(
+        ksun,
+        "supercall/dispatch.c",
+        """    {
+        .cmd = KSU_IOCTL_CHECK_SAFEMODE,
+        .name = "CHECK_SAFEMODE",
+        .handler = do_check_safemode,
+        .perm_check = always_allow
+    },""",
+        """    {
+        .cmd = KSU_IOCTL_CHECK_SAFEMODE,
+        .name = "CHECK_SAFEMODE",
+        .handler = do_check_safemode,
+        .perm_check = manager_root_or_su
+    },""",
+    )
+
+    # 2. Gate KSU_INSTALL_MAGIC on manager_root_or_su and replace __x64_sys_reboot kprobe with sys_call_table hook
+    edit(
+        ksun,
+        "supercall/supercall.c",
+        '#include "manager/manager_identity.h"',
+        '#include "manager/manager_identity.h"\n#include "policy/allowlist.h"\n#if defined(__x86_64__)\n#include "hook/syscall_hook.h"\n#include <asm/unistd.h>\n#endif',
+    )
+
+    edit(
+        ksun,
+        "supercall/supercall.c",
+        """    /* Check if this is a request to install KSU fd */
+    if (magic1 == KSU_INSTALL_MAGIC1 && magic2 == KSU_INSTALL_MAGIC2) {
+        struct ksu_install_fd_tw *tw;
+
+        tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+        if (!tw)
+            return 0;
+
+        tw->outp = (int __user *)arg4;
+        tw->cb.func = ksu_install_fd_tw_func;
+
+        if (task_work_add(current, &tw->cb, TWA_RESUME)) {
+            kfree(tw);
+            pr_warn("install fd add task_work failed\\n");
+        }
+    }""",
+        """    /* Check if this is a request to install KSU fd (restricted to root, manager, or granted su) */
+    if (magic1 == KSU_INSTALL_MAGIC1 && magic2 == KSU_INSTALL_MAGIC2) {
+        if (!manager_root_or_su())
+            return 0;
+
+#if defined(__x86_64__)
+        {
+            int fd = ksu_install_fd();
+            if (fd >= 0 && copy_to_user((int __user *)arg4, &fd, sizeof(fd))) {
+                pr_err("install ksu fd reply err\\n");
+                ksu_close_fd(fd);
+            }
+        }
+#else
+        struct ksu_install_fd_tw *tw;
+
+        tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+        if (!tw)
+            return 0;
+
+        tw->outp = (int __user *)arg4;
+        tw->cb.func = ksu_install_fd_tw_func;
+
+        if (task_work_add(current, &tw->cb, TWA_RESUME)) {
+            kfree(tw);
+            pr_warn("install fd add task_work failed\\n");
+        }
+#endif
+    }""",
+    )
+
+    edit(
+        ksun,
+        "supercall/supercall.c",
+        "static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)\n{\n    struct pt_regs *real_regs = PT_REAL_REGS(regs);",
+        "static int handle_reboot_supercall(struct pt_regs *real_regs)\n{",
+    )
+
+    edit(
+        ksun,
+        "supercall/supercall.c",
+        """static struct kprobe reboot_kp = {
+    .symbol_name = REBOOT_SYMBOL,
+    .pre_handler = reboot_handler_pre,
+};
+
+void __init ksu_supercalls_init(void)
+{
+    int rc;
+
+    ksu_supercall_dump_commands();
+
+    rc = register_kprobe(&reboot_kp);
+    if (rc) {
+        pr_err("reboot kprobe failed: %d\\n", rc);
+    } else {
+        pr_info("reboot kprobe registered successfully\\n");
+    }
+}
+
+void __exit ksu_supercalls_exit(void)
+{
+    unregister_kprobe(&reboot_kp);
+    ksu_supercall_cleanup_state();
+}""",
+        """#if defined(__x86_64__)
+static syscall_fn_t ksu_reboot_orig;
+
+static long __nocfi ksu_reboot_wrapper(const struct pt_regs *regs)
+{
+    handle_reboot_supercall((struct pt_regs *)regs);
+    return ksu_reboot_orig ? ksu_reboot_orig(regs) : -ENOSYS;
+}
+
+void __init ksu_supercalls_init(void)
+{
+    ksu_supercall_dump_commands();
+    ksu_syscall_table_hook(__NR_reboot, ksu_reboot_wrapper, &ksu_reboot_orig);
+    pr_info("reboot hooked via sys_call_table (no kprobe)\\n");
+}
+
+void __exit ksu_supercalls_exit(void)
+{
+    ksu_syscall_table_unhook(__NR_reboot);
+    ksu_supercall_cleanup_state();
+}
+#else
+static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    return handle_reboot_supercall(PT_REAL_REGS(regs));
+}
+
+static struct kprobe reboot_kp = {
+    .symbol_name = REBOOT_SYMBOL,
+    .pre_handler = reboot_handler_pre,
+};
+
+void __init ksu_supercalls_init(void)
+{
+    int rc;
+
+    ksu_supercall_dump_commands();
+
+    rc = register_kprobe(&reboot_kp);
+    if (rc) {
+        pr_err("reboot kprobe failed: %d\\n", rc);
+    } else {
+        pr_info("reboot kprobe registered successfully\\n");
+    }
+}
+
+void __exit ksu_supercalls_exit(void)
+{
+    unregister_kprobe(&reboot_kp);
+    ksu_supercall_cleanup_state();
+}
+#endif""",
+    )
+
+    # 3. Spoof /sys/fs/selinux/enforce -> "1" for non-root umounted apps in feature/selinux_hide.c
+    edit(
+        ksun,
+        "feature/selinux_hide.c",
+        '#include "ksu.h"\n#include "policy/feature.h"',
+        '#include "ksu.h"\n#include "policy/allowlist.h"\n#include "policy/feature.h"',
+    )
+
+    edit(
+        ksun,
+        "feature/selinux_hide.c",
+        "static void hook_selinux_status_open();",
+        """typedef ssize_t (*sel_read_enforce_fn)(struct file *filp, char __user *buf, size_t count, loff_t *ppos);
+static sel_read_enforce_fn orig_sel_read_enforce, *sel_read_enforce_slot;
+static ssize_t my_sel_read_enforce(struct file *filp, char __user *buf, size_t count, loff_t *ppos)
+{
+    if (likely(current_uid().val >= 10000 && ksu_selinux_hide_enabled && ksu_uid_should_umount(current_uid().val))) {
+        return simple_read_from_buffer(buf, count, ppos, "1", 1);
+    }
+    return orig_sel_read_enforce(filp, buf, count, ppos);
+}
+
+static void hook_selinux_enforce_read(void)
+{
+    if (orig_sel_read_enforce)
+        return;
+    if (!sel_read_enforce_slot) {
+        struct file_operations *ops = find_kernel_symbol_exact("sel_enforce_ops");
+        if (!ops) {
+            pr_err("selinux_hide: sel_enforce_ops not found, enforce read spoof will not work\\n");
+            return;
+        }
+        sel_read_enforce_slot = (sel_read_enforce_fn *)&ops->read;
+    }
+    sel_read_enforce_fn new_fn = my_sel_read_enforce;
+    orig_sel_read_enforce = *sel_read_enforce_slot;
+    int ret = ksu_patch_text(sel_read_enforce_slot, &new_fn, sizeof(new_fn), KSU_PATCH_TEXT_FLUSH_DCACHE);
+    if (ret) {
+        pr_err("selinux_hide: init: patch_text sel_read_enforce err: %d\\n", ret);
+        sel_read_enforce_slot = NULL;
+        orig_sel_read_enforce = NULL;
+    }
+}
+
+static void hook_selinux_status_open();""",
+    )
+
+    edit(
+        ksun,
+        "feature/selinux_hide.c",
+        "    hook_selinux_status_open();",
+        "    hook_selinux_status_open();\n    hook_selinux_enforce_read();",
+    )
+
+    edit(
+        ksun,
+        "feature/selinux_hide.c",
+        """    if (sel_open_handle_status_slot && orig_sel_open_handle_status) {
+        ret = ksu_patch_text(sel_open_handle_status_slot, &orig_sel_open_handle_status,
+                             sizeof(orig_sel_open_handle_status), KSU_PATCH_TEXT_FLUSH_DCACHE);
+        orig_sel_open_handle_status = NULL;
+        if (ret) {
+            pr_err("selinux_hide: exit: patch_text sel_open_handle_status err: %d\\n", ret);
+        }
+    }""",
+        """    if (sel_open_handle_status_slot && orig_sel_open_handle_status) {
+        ret = ksu_patch_text(sel_open_handle_status_slot, &orig_sel_open_handle_status,
+                             sizeof(orig_sel_open_handle_status), KSU_PATCH_TEXT_FLUSH_DCACHE);
+        orig_sel_open_handle_status = NULL;
+        if (ret) {
+            pr_err("selinux_hide: exit: patch_text sel_open_handle_status err: %d\\n", ret);
+        }
+    }
+    if (sel_read_enforce_slot && orig_sel_read_enforce) {
+        ret = ksu_patch_text(sel_read_enforce_slot, &orig_sel_read_enforce,
+                             sizeof(orig_sel_read_enforce), KSU_PATCH_TEXT_FLUSH_DCACHE);
+        orig_sel_read_enforce = NULL;
+        if (ret) {
+            pr_err("selinux_hide: exit: patch_text sel_read_enforce err: %d\\n", ret);
+        }
+    }""",
+    )
+
+    edit(
+        ksun,
+        "feature/selinux_hide.c",
+        "    hook_selinux_status_open();\n}",
+        "    hook_selinux_status_open();\n    hook_selinux_enforce_read();\n}",
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("ksun_kernel_dir", type=Path, help="Path to KernelSU-Next/kernel directory")
+    args = ap.parse_args()
+    apply_hardening(args.ksun_kernel_dir)
+    print("Applied KernelSU-Next x86_64 hardening cleanly.")
+
+
+if __name__ == "__main__":
+    main()

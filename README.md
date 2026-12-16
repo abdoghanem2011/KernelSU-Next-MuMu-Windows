@@ -1,0 +1,76 @@
+# KernelSU-Next-MuMu-Windows
+
+Port of **KernelSU Next (`v3.4.2` / `33355`)** + **SUSFS (`v2.3.0`)** with stealth hardening for **MuMuPlayer on Windows (`x86_64`, Android 15, Linux `6.1.90-perf+`)**, inspired by [Jordan231111/KernelSU-Emulator](https://github.com/Jordan231111/KernelSU-Emulator).
+
+> **Disclaimer:** Not affiliated with NetEase, KernelSU Next, or SUSFS. Use at your own risk. Modifying emulator system partitions and kernel images should only be done with a backup.
+
+## Features
+
+- **Real KernelSU Next (`v3.4.2` / `33355`, `LKM`):** Replaces MuMu's built-in KernelSU (`v3.2.5`) stub with late-loaded `kernelsu.ko` (`x86_64` syscall table dispatcher).
+- **SUSFS (`v2.3.0` + `ksu_susfs`):** Full `x86_64` port of `susfs_guard_lkm.ko` + static `ksu_susfs` client with `kernelsu:`-qualified `ksu_uid_should_umount` and `__ksu_is_allow_uid_for_current` gate resolution (bypassing dead built-in `vmlinux` symbols).
+- **Stealth & Hardening:**
+  - Restricts `KSU_INSTALL_MAGIC` supercalls, `KSU_IOCTL_GET_INFO*`, and `KSU_IOCTL_CHECK_SAFEMODE` to root, KernelSU Manager, or granted `su` UIDs (`manager_root_or_su`).
+  - Hooks `__NR_reboot` via `sys_call_table` instead of registering a `__x64_sys_reboot` kprobe.
+  - Strips ` (build-user@build-host)` from `/proc/version` (`vmlinux`) so zero `@` mentions appear in kernel identity strings.
+  - Enables `selinux_hide` (`ID=4`) and hooks `sel_enforce_ops->read` so unmounted app UIDs read `/sys/fs/selinux/enforce` as `1`.
+  - Spoofs `/system` `overlayfs` (`0x794c7630`) to `ext4` (`0xef53`) for non-root apps via `mumu_overlay`.
+  - Boots with `norc=1` (no `allow_shell=1`), `shell_su_adb_only=1` (`ID=6`), `hide_modules=susfs_guard_lkm,kernelsu`, and `sus_path` rules on helper paths.
+
+---
+
+## Quick Install (From Release Bundle)
+
+End users on a supported MuMuPlayer Android 15 instance (`6.1.90-perf+`) **do not need WSL2, Clang, or manual patching**.
+
+### Prerequisites
+- MuMuPlayer (Windows, Android 15 `x86_64` instance) running with **System disk writable** and **Root enabled temporarily** (in MuMu instance settings) for initial installation.
+- Android Platform Tools (`adb.exe` on `PATH` or MuMu's `adb.exe`, auto-detected).
+
+### Steps
+1. Extract the release ZIP (`SHA256SUMS.txt` can be verified with `Get-FileHash`).
+2. Open PowerShell in the extracted directory and run:
+   ```powershell
+   .\scripts\install.ps1 -BundleDir .\bundle -Instance 0
+   ```
+   The installer:
+   - Checks `x86_64` architecture, `/proc/version`, and `/dev/block/sda3` kernel hash.
+   - Saves an automatic backup of stock `sda3:/kernel` to `backups\instance-0\kernel.stock`.
+   - Applies `kernel.kpatch` purely in PowerShell (`.NET` `GZipStream`), verifying the patched SHA-256 before flashing `/dev/block/sda3`.
+   - Pushes `kernelsu.ko`, `susfs_guard_lkm.ko`, `ksu_susfs`, `dusk` (`ksud`), `boot.sh`, `powerbtnd` wrapper, and KernelSU-Next Manager APK.
+   - Cold-restarts the VM via `MuMuManager.exe`.
+3. Verify the installation and app-level stealth:
+   ```powershell
+   .\scripts\verify.ps1
+   ```
+4. Once confirmed working, you may turn **off** MuMu's built-in Root toggle if desired and use KernelSU Next Manager for per-app root control (`adb` shell remains protected by `shell_su_adb_only=1`).
+
+### Uninstall / Restore Stock
+```powershell
+.\scripts\uninstall.ps1 -Instance 0
+```
+Restores the backed-up `kernel.stock` to `/dev/block/sda3`, restores `/system/bin/powerbtnd.real` to `/system/bin/powerbtnd`, removes installed files, and restarts the VM.
+
+---
+
+## Building From Source (WSL2 + Windows)
+
+Maintainers or users updating to a new MuMuPlayer kernel release can build every artifact cleanly from source:
+
+### Build Prerequisites
+- Windows 10/11 with **WSL2** (`Ubuntu 22.04+`) containing `clang`, `lld`, `llvm-strip`, `make`, `python3`, `lz4`, `gcc`, `flex`, `bison`, `bc`, `libelf-dev`, `libssl-dev`.
+- Stock MuMu VM running on ADB (`emulator-5554`) to extract `/dev/block/sda3:/kernel` and `/proc/config.gz`.
+
+### Build & Package
+1. In WSL2, run the full source build:
+   ```bash
+   bash scripts/build/build_all.sh
+   ```
+   This downloads pinned upstream sources (see `NOTICE.md`), extracts `Module.symvers` + `decoded_kallsyms.txt` directly from the VM's `vmlinux`, dynamically patches `vmlinux` + repacks `kernel.patched`, builds hardened `kernelsu.stripped.ko`, `susfs_guard_lkm.stripped.ko`, and static `ksu_susfs`, and generates `kernel.kpatch` against stock `sda3:/kernel`.
+2. In Windows PowerShell, package a distributable release bundle (without redistributing NetEase's proprietary kernel):
+   ```powershell
+   .\scripts\build\package_release.ps1 -OutDir .\out -DistDir .\dist
+   ```
+
+## License
+
+MIT for repository tooling ([LICENSE](LICENSE)); upstream kernel modules and binaries remain under their respective GPL-2.0 / GPL-3.0 / AGPL-3.0 licenses ([NOTICE.md](NOTICE.md)).

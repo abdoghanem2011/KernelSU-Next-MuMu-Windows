@@ -1,0 +1,23 @@
+# Build outputs and downloads
+dist/
+out/
+work/
+backups/
+downloads/
+*.ko
+*.patched
+*.kpatch
+*.vmlinux
+*.img
+*.vdi
+*.apk
+*.tar.gz
+*.tar.xz
+*.zip
+test_ksu_probe
+
+# Python / OS artifacts
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db

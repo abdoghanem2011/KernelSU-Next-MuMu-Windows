@@ -1,0 +1,65 @@
+[CmdletBinding()]
+param(
+    [int]$Instance = 0,
+    [string]$Device = ""
+)
+
+$ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "common.ps1")
+
+$Adb = Resolve-AdbExe
+$Dev = Resolve-AdbDevice -Adb $Adb -Instance $Instance -ExplicitDevice $Device
+
+$out = Invoke-AdbRootScript -Adb $Adb -Device $Dev -Script @'
+set -eu
+echo "=== VERSIONS ==="
+KVER="$(/data/adb/ksud debug version | tr -d '\r')"
+SVER="$(/data/adb/ksu/bin/ksu_susfs show version | tr -d '\r')"
+SSUP="$(/data/adb/ksud susfs support | tr -d '\r')"
+echo "KSU=$KVER | SUSFS=$SVER | SUPPORT=$SSUP"
+
+echo "=== PROC_VERSION ==="
+PV="$(cat /proc/version | tr -d '\r')"
+echo "$PV"
+if echo "$PV" | grep -q '@'; then
+    echo "FAIL: @ present in /proc/version"
+    exit 1
+fi
+
+echo "=== KPROBES ==="
+if grep -q '__x64_sys_reboot' /sys/kernel/debug/kprobes/list 2>/dev/null; then
+    echo "FAIL: __x64_sys_reboot kprobe present"
+    exit 1
+fi
+echo "OK: no reboot kprobe"
+
+echo "=== LSMOD ==="
+if lsmod | grep -qE '^(kernelsu|susfs_guard_lkm)[[:space:]]'; then
+    echo "FAIL: hidden module visible in lsmod"
+    exit 1
+fi
+echo "OK: modules hidden from lsmod"
+
+echo "=== APP_UID_10123 ==="
+runcon u:r:untrusted_app:s0:c512,c768 /data/adb/ksu/bin/busybox setuidgid 10123 /system/bin/sh -c '
+  SE="$(cat /sys/fs/selinux/enforce 2>&1)"
+  ST="$(stat -f -c "%t" /system 2>&1)"
+  echo "APP_SELINUX_ENFORCE=$SE"
+  echo "APP_STATFS_SYSTEM=0x$ST"
+  test "$SE" = "1"
+  test "$ST" = "ef53"
+  for p in /system/etc/ksu-emulator /system/bin/powerbtnd.real /proc/susfs_path /sys/module/kernelsu /sys/module/susfs_guard_lkm; do
+      if ls -d "$p" >/dev/null 2>&1; then
+          echo "FAIL: visible path $p"
+          exit 1
+      fi
+  done
+  echo "APP_PATHS_HIDDEN=OK"
+'
+echo "ALL_CHECKS_PASSED"
+'@
+
+$out | ForEach-Object { Write-Host $_ }
+if (($out -join "`n") -notmatch "ALL_CHECKS_PASSED") {
+    throw "Verification did not complete cleanly."
+}
