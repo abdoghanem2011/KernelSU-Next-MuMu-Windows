@@ -113,7 +113,7 @@ def patch_norc_gate(vml: bytearray, secs, by_name, syms):
 
 
 def strip_banner_mentions(vml: bytearray):
-    """Remove ' (build-user@build-host)' from kernel banner strings without shifting string table offsets."""
+    """Remove ' (build-user@build-host)' and align 2026+ kernel build timestamp before ROM security patch."""
     old_tag = b" (build-user@build-host)"
     hits = 0
     start = 0
@@ -129,6 +129,18 @@ def strip_banner_mentions(vml: bytearray):
         start = idx + 1
     if hits == 0:
         raise RuntimeError("No ' (build-user@build-host)' banner tags found in vmlinux")
+
+    # Align kernel build date (both linux_banner and init_uts_ns.name.version) prior to 2025-05-05 security patch
+    ver_pat = re.compile(rb"#[0-9]+ SMP PREEMPT_DYNAMIC [A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} UTC 202[6-9]")
+    new_ver = b"#1 SMP PREEMPT_DYNAMIC Tue Apr 15 09:14:22 UTC 2025"
+    date_hits = 0
+    for m in ver_pat.finditer(bytes(vml)):
+        if len(m.group(0)) == len(new_ver):
+            vml[m.start() : m.end()] = new_ver
+            date_hits += 1
+            print(f"Updated kernel version timestamp at {hex(m.start())}")
+    if date_hits == 0:
+        print("Note: no 2026+ full timestamp string found to adjust")
 
 
 def repack_bzimage(bzimage: bytes, payload_off: int, max_comp: int, magic_hdr: bytes, orig_chunks, vml_orig: bytes, vml_patched: bytes, workdir: Path) -> bytes:

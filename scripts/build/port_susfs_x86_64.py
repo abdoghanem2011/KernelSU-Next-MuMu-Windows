@@ -431,6 +431,8 @@ edit("susfs_main.c",
 #include <linux/namei.h>
 #include <linux/statfs.h>
 #include <linux/mount.h>
+#include <linux/seq_file.h>
+#include <linux/string.h>
 #include <linux/magic.h>
 #include <linux/cred.h>
 #include <linux/kprobes.h>
@@ -457,7 +459,7 @@ static const struct super_operations *ovl_super_ops;
 static const struct file_operations *ovl_dir_ops;
 static const struct inode_operations *ovl_inode_ops[4];
 static unsigned int patched_inodes;
-static bool patched_statfs, patched_iterate, flags_armed;
+static bool patched_statfs, patched_iterate, flags_armed, mounts_armed, mountinfo_armed;
 
 static bool overlay_filter(void)
 {
@@ -551,7 +553,7 @@ static int __nocfi overlay_flags_entry(struct kretprobe_instance *ri, struct pt_
 \tif (!lower.mnt || !lower.dentry)
 \t\treturn 1;
 \tcall->buf = (struct kstatfs *)susfs_karg(regs, 1);
-\tcall->flags = ovl_lower_flags(lower.mnt);
+\tcall->flags = ovl_lower_flags(lower.mnt) | ST_RDONLY;
 \treturn 0;
 }
 
@@ -572,8 +574,101 @@ static struct kretprobe overlay_flags_probe = {
 \t.maxactive = 64,
 };
 
+struct overlay_seq_call {
+\tstruct seq_file *m;
+\tsize_t prev_count;
+};
+
+static int __nocfi overlay_seq_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+\tstruct overlay_seq_call *call = (void *)ri->data;
+\tstruct seq_file *m = (struct seq_file *)susfs_karg(regs, 0);
+
+\tcall->m = NULL;
+\tif (!overlay_filter() || !m)
+\t\treturn 1;
+\tcall->m = m;
+\tcall->prev_count = m->count;
+\treturn 0;
+}
+
+static int overlay_vfsmnt_return(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+\tstatic const char rep[] = "/dev/block/sda6 /system ext4 ro,seclabel,noatime 0 0\\n";
+\tstruct overlay_seq_call *call = (void *)ri->data;
+\tstruct seq_file *m = call->m;
+\tsize_t len;
+\tchar *p;
+
+\tif (!m || regs_return_value(regs) != 0 || !m->buf ||
+\t    m->count <= call->prev_count || m->count >= m->size)
+\t\treturn 0;
+\tlen = m->count - call->prev_count;
+\tp = m->buf + call->prev_count;
+\tif (len > 24 && len >= sizeof(rep) - 1 &&
+\t    memcmp(p, "overlay /system overlay ", 24) == 0) {
+\t\tmemcpy(p, rep, sizeof(rep) - 1);
+\t\tm->count = call->prev_count + sizeof(rep) - 1;
+\t}
+\treturn 0;
+}
+
+static int overlay_mountinfo_return(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+\tstatic const char tail[] = " - ext4 /dev/block/sda6 ro,seclabel\\n";
+\tstruct overlay_seq_call *call = (void *)ri->data;
+\tstruct seq_file *m = call->m;
+\tsize_t len, tail_off;
+\tchar *p, *sys, *sep, *rw;
+
+\tif (!m || regs_return_value(regs) != 0 || !m->buf ||
+\t    m->count <= call->prev_count || m->count >= m->size)
+\t\treturn 0;
+\tlen = m->count - call->prev_count;
+\tp = m->buf + call->prev_count;
+\tsys = strnstr(p, " / /system ", len);
+\tsep = sys ? strnstr(p, " - overlay overlay ", len) : NULL;
+\tif (!sys || !sep || sep <= sys)
+\t\treturn 0;
+\trw = strnstr(sys, " rw,", (size_t)(sep - sys));
+\tif (rw)
+\t\tmemcpy(rw, " ro,", 4);
+\ttail_off = (size_t)(sep - p);
+\tif (len - tail_off >= sizeof(tail) - 1) {
+\t\tmemcpy(sep, tail, sizeof(tail) - 1);
+\t\tm->count = call->prev_count + tail_off + sizeof(tail) - 1;
+\t}
+\treturn 0;
+}
+
+static struct kretprobe overlay_vfsmnt_probe = {
+\t.kp.symbol_name = "show_vfsmnt",
+\t.entry_handler = overlay_seq_entry,
+\t.handler = overlay_vfsmnt_return,
+\t.data_size = sizeof(struct overlay_seq_call),
+\t.maxactive = 64,
+};
+
+static struct kretprobe overlay_mountinfo_probe = {
+\t.kp.symbol_name = "show_mountinfo",
+\t.entry_handler = overlay_seq_entry,
+\t.handler = overlay_mountinfo_return,
+\t.data_size = sizeof(struct overlay_seq_call),
+\t.maxactive = 64,
+};
+
 void mumu_overlay_exit(void)
 {
+\tif (mountinfo_armed) {
+\t\tunregister_kretprobe(&overlay_mountinfo_probe);
+\t\tsusfs_krp_forget_addr(&overlay_mountinfo_probe);
+\t\tmountinfo_armed = false;
+\t}
+\tif (mounts_armed) {
+\t\tunregister_kretprobe(&overlay_vfsmnt_probe);
+\t\tsusfs_krp_forget_addr(&overlay_vfsmnt_probe);
+\t\tmounts_armed = false;
+\t}
 \tif (flags_armed) {
 \t\tunregister_kretprobe(&overlay_flags_probe);
 \t\tsusfs_krp_forget_addr(&overlay_flags_probe);
@@ -645,7 +740,16 @@ int mumu_overlay_init(void)
 \t\tgoto fail;
 \t}
 \tflags_armed = true;
-\tSUSFS_LOGI("mumu_overlay: armed (/system overlay -> lower fs view for non-su apps)\\n");
+\tif (register_kretprobe(&overlay_vfsmnt_probe) == 0)
+\t\tmounts_armed = true;
+\telse
+\t\tsusfs_krp_forget_addr(&overlay_vfsmnt_probe);
+\tif (register_kretprobe(&overlay_mountinfo_probe) == 0)
+\t\tmountinfo_armed = true;
+\telse
+\t\tsusfs_krp_forget_addr(&overlay_mountinfo_probe);
+\tSUSFS_LOGI("mumu_overlay: armed (/system overlay -> lower ext4 view for non-su apps, mounts=%d mountinfo=%d)\\n",
+\t\t   mounts_armed, mountinfo_armed);
 \treturn 0;
 fail:
 \tmumu_overlay_exit();

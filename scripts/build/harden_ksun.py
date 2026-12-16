@@ -243,12 +243,127 @@ void __exit ksu_supercalls_exit(void)
 #endif""",
     )
 
-    # 3. Spoof /sys/fs/selinux/enforce -> "1" for non-root umounted apps in feature/selinux_hide.c
+    # 3. Spoof /sys/fs/selinux/enforce -> "1" and enforce netlink RTM_GETLINK/RTM_GETNEIGH denials for non-root umounted apps
     edit(
         ksun,
         "feature/selinux_hide.c",
         '#include "ksu.h"\n#include "policy/feature.h"',
-        '#include "ksu.h"\n#include "policy/allowlist.h"\n#include "policy/feature.h"',
+        '#include "ksu.h"\n#include "policy/allowlist.h"\n#include "policy/feature.h"\n'
+        '#include <linux/netlink.h>\n#include <linux/rtnetlink.h>\n#include <linux/skbuff.h>\n#include <net/sock.h>',
+    )
+
+    edit(
+        ksun,
+        "feature/selinux_hide.c",
+        "static int my_setprocattr(const char *name, void *value, size_t size);\nstruct ksu_lsm_hook selinux_setprocattr_hook = KSU_LSM_HOOK_INIT(setprocattr, \"selinux_setprocattr\", my_setprocattr, 0);",
+        "static int my_setprocattr(const char *name, void *value, size_t size);\nstruct ksu_lsm_hook selinux_setprocattr_hook = KSU_LSM_HOOK_INIT(setprocattr, \"selinux_setprocattr\", my_setprocattr, 0);\n\n"
+        "typedef int (*netlink_send_fn)(struct sock *sk, struct sk_buff *skb);\n"
+        "static int __nocfi my_netlink_send(struct sock *sk, struct sk_buff *skb);\n"
+        "static struct ksu_lsm_hook selinux_netlink_send_hook = KSU_LSM_HOOK_INIT(netlink_send, \"selinux_netlink_send\", my_netlink_send, 0);",
+    )
+
+    edit(
+        ksun,
+        "feature/selinux_hide.c",
+        "call_orig:\n    return ((setprocattr_fn)selinux_setprocattr_hook.original)(name, value, size);\n}",
+        """call_orig:
+    return ((setprocattr_fn)selinux_setprocattr_hook.original)(name, value, size);
+}
+
+static int __nocfi my_netlink_send(struct sock *sk, struct sk_buff *skb)
+{
+    if (unlikely(current_uid().val >= 10000 && ksu_selinux_hide_enabled &&
+                 ksu_uid_should_umount(current_uid().val) &&
+                 sk && skb && sk->sk_family == AF_NETLINK &&
+                 sk->sk_protocol == NETLINK_ROUTE && sk->sk_security)) {
+        unsigned int data_len = skb->len;
+        unsigned char *data = skb->data;
+        struct sk_security_struct *sksec = sk->sk_security;
+        u32 checked_perm = 0;
+
+        while (data_len >= NLMSG_HDRLEN) {
+            struct nlmsghdr *nlh = (struct nlmsghdr *)data;
+            unsigned int msg_len;
+            u32 need_perm = 0;
+
+            if (nlh->nlmsg_len < NLMSG_HDRLEN || nlh->nlmsg_len > data_len)
+                break;
+
+            if (nlh->nlmsg_type == RTM_GETLINK) {
+#ifdef NETLINK_ROUTE_SOCKET__NLMSG_READPRIV
+                need_perm = NETLINK_ROUTE_SOCKET__NLMSG_READPRIV;
+#else
+                need_perm = 0x00800000U;
+#endif
+            } else if (nlh->nlmsg_type == RTM_GETNEIGH || nlh->nlmsg_type == RTM_GETNEIGHTBL) {
+#ifdef NETLINK_ROUTE_SOCKET__NLMSG_GETNEIGH
+                need_perm = NETLINK_ROUTE_SOCKET__NLMSG_GETNEIGH;
+#elif defined(NETLINK_ROUTE_SOCKET__NLMSG_READPRIV)
+                need_perm = NETLINK_ROUTE_SOCKET__NLMSG_READPRIV;
+#else
+                need_perm = 0x01000000U;
+#endif
+            }
+
+            if (need_perm && !(checked_perm & need_perm)) {
+                struct selinux_policy *live_policy;
+                u32 mysid = current_sid();
+                bool known = false;
+                bool allowed = true;
+
+                rcu_read_lock();
+                live_policy = rcu_dereference(selinux_state.policy);
+                if (live_policy && live_policy->sidtab &&
+                    sidtab_search(live_policy->sidtab, mysid) &&
+                    sidtab_search(live_policy->sidtab, sksec->sid)) {
+                    struct av_decision avd;
+                    known = true;
+                    security_compute_av_user_with_policy(live_policy, mysid, sksec->sid, sksec->sclass, &avd);
+                    allowed = ((avd.allowed & need_perm) == need_perm);
+                }
+                rcu_read_unlock();
+
+                if (known && !allowed)
+                    return -EACCES;
+                checked_perm |= need_perm;
+            }
+
+            msg_len = NLMSG_ALIGN(nlh->nlmsg_len);
+            if (msg_len >= data_len)
+                break;
+            data_len -= msg_len;
+            data += msg_len;
+        }
+    }
+    return ((netlink_send_fn)selinux_netlink_send_hook.original)(sk, skb);
+}""",
+    )
+
+    edit(
+        ksun,
+        "feature/selinux_hide.c",
+        """    ret = ksu_lsm_hook(&selinux_setprocattr_hook);
+    if (ret) {
+        pr_err("selinux_hide: init: selinux_setprocattr_hook err: %d\\n", ret);
+        goto unhook;
+    }""",
+        """    ret = ksu_lsm_hook(&selinux_setprocattr_hook);
+    if (ret) {
+        pr_err("selinux_hide: init: selinux_setprocattr_hook err: %d\\n", ret);
+        goto unhook;
+    }
+
+    ret = ksu_lsm_hook(&selinux_netlink_send_hook);
+    if (ret) {
+        pr_warn("selinux_hide: init: selinux_netlink_send_hook err: %d\\n", ret);
+    }""",
+    )
+
+    edit(
+        ksun,
+        "feature/selinux_hide.c",
+        "    ksu_lsm_unhook(&selinux_setprocattr_hook);",
+        "    ksu_lsm_unhook(&selinux_netlink_send_hook);\n    ksu_lsm_unhook(&selinux_setprocattr_hook);",
     )
 
     edit(

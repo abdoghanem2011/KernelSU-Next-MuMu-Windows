@@ -25,6 +25,10 @@ if echo "$PV" | grep -q '@'; then
     echo "FAIL: @ present in /proc/version"
     exit 1
 fi
+if echo "$PV" | grep -qE 'UTC 202[6-9]'; then
+    echo "FAIL: kernel build year >= 2026 in /proc/version"
+    exit 1
+fi
 
 echo "=== KPROBES ==="
 if grep -q '__x64_sys_reboot' /sys/kernel/debug/kprobes/list 2>/dev/null; then
@@ -54,6 +58,12 @@ runcon u:r:untrusted_app:s0:c512,c768 /data/adb/ksu/bin/busybox setuidgid 10123 
           exit 1
       fi
   done
+  SYS_MNT="$(grep " /system " /proc/mounts)"
+  echo "APP_PROC_MOUNTS_SYSTEM=$SYS_MNT"
+  if echo "$SYS_MNT" | grep -qE "overlay|upperdir|[[:space:]]rw,"; then
+      echo "FAIL: /system overlay or rw exposed in /proc/mounts"
+      exit 1
+  fi
   echo "APP_PATHS_HIDDEN=OK"
 '
 echo "ALL_CHECKS_PASSED"

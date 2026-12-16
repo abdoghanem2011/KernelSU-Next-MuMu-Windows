@@ -11,9 +11,9 @@ Port of **KernelSU Next (`v3.4.2` / `33355`)** + **SUSFS (`v2.3.0`)** with steal
 - **Stealth & Hardening:**
   - Restricts `KSU_INSTALL_MAGIC` supercalls, `KSU_IOCTL_GET_INFO*`, and `KSU_IOCTL_CHECK_SAFEMODE` to root, KernelSU Manager, or granted `su` UIDs (`manager_root_or_su`).
   - Hooks `__NR_reboot` via `sys_call_table` instead of registering a `__x64_sys_reboot` kprobe.
-  - Strips ` (build-user@build-host)` from `/proc/version` (`vmlinux`) so zero `@` mentions appear in kernel identity strings.
-  - Enables `selinux_hide` (`ID=4`) and hooks `sel_enforce_ops->read` so unmounted app UIDs read `/sys/fs/selinux/enforce` as `1`.
-  - Spoofs `/system` `overlayfs` (`0x794c7630`) to `ext4` (`0xef53`) for non-root apps via `mumu_overlay`.
+  - Strips ` (build-user@build-host)` from `/proc/version` (`vmlinux`) so zero `@` mentions appear in kernel identity strings, and aligns the kernel build timestamp (`Tue Apr 15 09:14:22 UTC 2025`) prior to the ROM security patch (`2025-05-05`).
+  - Enables `selinux_hide` (`ID=4`), hooks `sel_enforce_ops->read` so unmounted app UIDs read `/sys/fs/selinux/enforce` as `1`, and enforces AOSP SELinux `netlink_send` denials (`-EACCES`) on `RTM_GETLINK` / `RTM_GETNEIGH` / `RTM_GETNEIGHTBL` for unmounted apps (`untrusted_app`).
+  - Spoofs `/system` `overlayfs` (`0x794c7630`) to `ext4` (`0xef53`) via `mumu_overlay` and rewrites `/system` overlay entries in `/proc/mounts` (`show_vfsmnt`) and `/proc/self/mountinfo` (`show_mountinfo`) as read-only `/dev/block/sda6` `ext4` for non-root apps.
   - Boots with `norc=1` (no `allow_shell=1`), `shell_su_adb_only=1` (`ID=6`), `hide_modules=susfs_guard_lkm,kernelsu`, and `sus_path` rules on helper paths.
 
 ---
