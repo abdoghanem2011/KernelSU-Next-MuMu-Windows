@@ -11,9 +11,9 @@ Port of **KernelSU Next (`v3.4.2` / `33355`)** + **SUSFS (`v2.3.0`)** with steal
 - **Stealth & Hardening:**
   - Restricts `KSU_INSTALL_MAGIC` supercalls, `KSU_IOCTL_GET_INFO*`, and `KSU_IOCTL_CHECK_SAFEMODE` to root, KernelSU Manager, or granted `su` UIDs (`manager_root_or_su`).
   - Hooks 64-bit `__NR_reboot` (`sys_call_table[169]`) and 32-bit `__NR_ia32_reboot` (`ia32_sys_call_table[88]`) directly via the syscall tables instead of registering a `__x64_sys_reboot` kprobe.
-  - Strips ` (build-user@build-host)` from `/proc/version` (`vmlinux`) so zero `@` mentions appear in kernel identity strings, and aligns the kernel build timestamp (`Tue Apr 15 09:14:22 UTC 2025`) prior to the ROM security patch (`2025-05-05`).
+  - Strips ` (build-user@build-host)` from `/proc/version` (`vmlinux`) so zero `@` mentions appear in kernel identity strings, and aligns the kernel build timestamp (`Tue Apr 15 09:14:22 UTC 2025`) prior to the ROM security patch (`2025-05-05`); `ksu_susfs set_uname <release> <version>` updates `init_uts_ns` directly so `uname(2)`, `/proc/version`, and `/proc/sys/kernel/{version,osrelease}` all stay in sync.
   - Enables `selinux_hide` (`ID=4`), hooks `sel_enforce_ops->read` so unmounted app UIDs read `/sys/fs/selinux/enforce` as `1`, and enforces AOSP SELinux `netlink_send` denials (`-EACCES`) on `RTM_GETLINK` / `RTM_GETNEIGH` / `RTM_GETNEIGHTBL` for unmounted apps (`untrusted_app`).
-  - Spoofs `/system` `overlayfs` (`0x794c7630`) to `ext4` (`0xef53`) via `mumu_overlay`, rewrites `/system` overlay entries in `/proc/mounts` (`show_vfsmnt`) and `/proc/self/mountinfo` (`show_mountinfo`) as read-only `/dev/block/sda6` `ext4`, and filters runtime framework Unix domain sockets (`/data/adb/...`, `.teesim-ctl`, `rezygisk`, `zygisk`, etc.) from `/proc/net/unix` (`unix_seq_show`) for unmounted app UIDs.
+  - Spoofs `/system` `overlayfs` (`0x794c7630`) to `ext4` (`0xef53`) via `mumu_overlay`, rewrites `/system` overlay entries in `/proc/mounts` (`show_vfsmnt`) and `/proc/self/mountinfo` (`show_mountinfo`) as read-only `/dev/block/sda6` `ext4`, filters runtime framework Unix domain sockets (`/data/adb/...`, `.teesim-ctl`, `rezygisk`, `zygisk`, etc.) from `/proc/net/unix` (`unix_seq_show`), and spoofs `Seccomp: 2`, `Seccomp_filters: 1`, and `NoNewPrivs: 1` (`/proc/<pid>/status` + `prctl`) for unmounted app UIDs.
   - Boots with `norc=1` (no `allow_shell=1`), `shell_su_adb_only=1` (`ID=6`), `hide_modules=susfs_guard_lkm,kernelsu`, synchronous `on post-fs-data` execution via `/system/etc/init/ksu-emulator.rc`, `chmod 0755` on module shell scripts, and `sus_path` rules on helper paths.
 
 ---
@@ -70,6 +70,10 @@ Maintainers or users updating to a new MuMuPlayer kernel release can build every
    ```powershell
    .\scripts\build\package_release.ps1 -OutDir .\out -DistDir .\dist
    ```
+
+## Notes & Compatibility
+
+- **Key Attestation / TrickyStore:** MuMu's stock Keymaster 4.1 HAL reports software-backed `SecurityLevel`, causing TrickyStore / TrickyStoreOSS to report `teeBroken=false` and fall back to broken hardware mode (`0000...` vbmeta digest mismatch) unless leaf-cert generation (`!`) is explicitly requested. Add `!` after target package names in `/data/adb/tricky_store/target.txt` (for example `com.example.app!`).
 
 ## License
 

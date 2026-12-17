@@ -437,7 +437,10 @@ edit("susfs_main.c",
 #include <linux/cred.h>
 #include <linux/kprobes.h>
 #include <linux/rcupdate.h>
+#include <linux/prctl.h>
+#include <asm/unistd.h>
 #include "ksu_umount_gate.h"
+#include "susfs_fp_hook.h"
 #include "symbol_resolver.h"
 #include "patch_memory.h"
 #include "susfs_kprobe.h"
@@ -459,7 +462,7 @@ static const struct super_operations *ovl_super_ops;
 static const struct file_operations *ovl_dir_ops;
 static const struct inode_operations *ovl_inode_ops[4];
 static unsigned int patched_inodes;
-static bool patched_statfs, patched_iterate, flags_armed, mounts_armed, mountinfo_armed, unix_armed;
+static bool patched_statfs, patched_iterate, flags_armed, mounts_armed, mountinfo_armed, unix_armed, status_armed;
 
 static bool overlay_filter(void)
 {
@@ -714,8 +717,153 @@ static struct kretprobe proc_unix_probe = {
 \t.maxactive = 64,
 };
 
+static void proc_status_flip_zero(char *buf, size_t len, const char *needle, char val)
+{
+\tsize_t nlen = strlen(needle);
+\tsize_t i;
+
+\tif (nlen < 2 || nlen > len)
+\t\treturn;
+\tfor (i = 0; i <= len - nlen; i++) {
+\t\tif (buf[i] == needle[0] && memcmp(buf + i, needle, nlen) == 0) {
+\t\t\tbuf[i + nlen - 2] = val;
+\t\t\treturn;
+\t\t}
+\t}
+}
+
+static bool proc_status_is_app_uid(const char *buf, size_t len)
+{
+\tstatic const char key[] = "\\nUid:\\t";
+\tsize_t klen = sizeof(key) - 1;
+\tsize_t i;
+
+\tif (len <= klen)
+\t\treturn false;
+\tfor (i = 0; i <= len - klen; i++) {
+\t\tif (buf[i] == '\\n' && memcmp(buf + i, key, klen) == 0) {
+\t\t\tsize_t pos = i + klen;
+\t\t\tunsigned long uid = 0;
+\t\t\tbool any = false;
+
+\t\t\twhile (pos < len && buf[pos] >= '0' && buf[pos] <= '9') {
+\t\t\t\tuid = uid * 10 + (unsigned long)(buf[pos] - '0');
+\t\t\t\tany = true;
+\t\t\t\tpos++;
+\t\t\t}
+\t\t\treturn any && uid >= 10000;
+\t\t}
+\t}
+\treturn false;
+}
+
+static int proc_status_seq_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+\tstruct overlay_seq_call *call = (void *)ri->data;
+\tstruct seq_file *m = (struct seq_file *)susfs_karg(regs, 0);
+
+\tif (!susfs_is_current_proc_umounted_app() || !m) {
+\t\tcall->m = NULL;
+\t\treturn 0;
+\t}
+\tcall->m = m;
+\tcall->prev_count = m->count;
+\treturn 0;
+}
+
+static int proc_status_seq_return(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+\tstruct overlay_seq_call *call = (void *)ri->data;
+\tstruct seq_file *m = call->m;
+\tchar *chunk;
+\tsize_t clen;
+
+\tif (!m || regs_return_value(regs) != 0 || !m->buf ||
+\t    m->count <= call->prev_count || m->count >= m->size)
+\t\treturn 0;
+\tchunk = m->buf + call->prev_count;
+\tclen = m->count - call->prev_count;
+\tif (!proc_status_is_app_uid(chunk, clen))
+\t\treturn 0;
+\tproc_status_flip_zero(chunk, clen, "\\nNoNewPrivs:\\t0\\n", '1');
+\tproc_status_flip_zero(chunk, clen, "\\nSeccomp:\\t0\\n", '2');
+\tproc_status_flip_zero(chunk, clen, "\\nSeccomp_filters:\\t0\\n", '1');
+\treturn 0;
+}
+
+static struct kretprobe proc_status_probe = {
+\t.kp.symbol_name = "proc_pid_status",
+\t.handler = proc_status_seq_return,
+\t.entry_handler = proc_status_seq_entry,
+\t.data_size = sizeof(struct overlay_seq_call),
+\t.maxactive = 64,
+};
+
+static susfs_syscall_fn_t overlay_orig_prctl;
+#ifdef CONFIG_IA32_EMULATION
+static susfs_syscall_fn_t overlay_orig_prctl_compat;
+#define MUMU_IA32_NR_PRCTL 172
+#else
+#define MUMU_IA32_NR_PRCTL 0
+#endif
+
+static __nocfi long overlay_handle_prctl(susfs_syscall_fn_t orig,
+\t\t\t\t\t const struct pt_regs *regs)
+{
+\tunsigned long a[6];
+\tlong ret;
+
+\tif (!orig)
+\t\treturn -ENOSYS;
+\tsyscall_get_arguments(current, (struct pt_regs *)regs, a);
+\tret = orig(regs);
+\tif (ret == 0 && susfs_is_current_proc_umounted_app()) {
+\t\tint option = (int)a[0];
+
+\t\tif (option == PR_GET_SECCOMP)
+\t\t\treturn 2;
+\t\tif (option == PR_GET_NO_NEW_PRIVS)
+\t\t\treturn 1;
+\t}
+\treturn ret;
+}
+
+static __nocfi long overlay_wrap_prctl(const struct pt_regs *regs)
+{
+\treturn overlay_handle_prctl(READ_ONCE(overlay_orig_prctl), regs);
+}
+
+#ifdef CONFIG_IA32_EMULATION
+static __nocfi long overlay_wrap_compat_prctl(const struct pt_regs *regs)
+{
+\treturn overlay_handle_prctl(READ_ONCE(overlay_orig_prctl_compat), regs);
+}
+#endif
+
+static struct susfs_fp_hook overlay_prctl_hook = {
+\t.nr = __NR_prctl,
+\t.nr_compat = MUMU_IA32_NR_PRCTL,
+\t.name = "mumu_overlay/prctl",
+\t.sym = "__x64_sys_prctl",
+\t.wrapper = overlay_wrap_prctl,
+#ifdef CONFIG_IA32_EMULATION
+\t.wrapper_compat = overlay_wrap_compat_prctl,
+\t.orig_slot_compat = &overlay_orig_prctl_compat,
+#endif
+\t.orig_slot = &overlay_orig_prctl,
+};
+
 void mumu_overlay_exit(void)
 {
+\tif (overlay_prctl_hook.installed) {
+\t\tsusfs_fp_remove(&overlay_prctl_hook);
+\t\tsusfs_fp_drain();
+\t}
+\tif (status_armed) {
+\t\tunregister_kretprobe(&proc_status_probe);
+\t\tsusfs_krp_forget_addr(&proc_status_probe);
+\t\tstatus_armed = false;
+\t}
 \tif (unix_armed) {
 \t\tunregister_kretprobe(&proc_unix_probe);
 \t\tsusfs_krp_forget_addr(&proc_unix_probe);
@@ -814,8 +962,14 @@ int mumu_overlay_init(void)
 \t\tunix_armed = true;
 \telse
 \t\tsusfs_krp_forget_addr(&proc_unix_probe);
-\tSUSFS_LOGI("mumu_overlay: armed (/system overlay -> lower ext4 view for non-su apps, mounts=%d mountinfo=%d unix=%d)\\n",
-\t\t   mounts_armed, mountinfo_armed, unix_armed);
+\tif (register_kretprobe(&proc_status_probe) == 0)
+\t\tstatus_armed = true;
+\telse
+\t\tsusfs_krp_forget_addr(&proc_status_probe);
+\tif (susfs_fp_install(&overlay_prctl_hook) != 0)
+\t\tSUSFS_LOGI("mumu_overlay: prctl fp hook unavailable\\n");
+\tSUSFS_LOGI("mumu_overlay: armed (/system overlay -> lower ext4 view for non-su apps, mounts=%d mountinfo=%d unix=%d status=%d prctl=%d)\\n",
+\t\t   mounts_armed, mountinfo_armed, unix_armed, status_armed, overlay_prctl_hook.installed);
 \treturn 0;
 fail:
 \tmumu_overlay_exit();
@@ -1111,16 +1265,161 @@ edit("susfs_supercall.c",
      ".symbol_name = \"__x64_sys_reboot\",")
 
 # 12. susfs_uname.c
-edit("susfs_uname.c", "#include \"susfs_kprobe.h\"", "#include \"susfs_kprobe.h\"\n#include \"susfs_regs.h\"")
+edit("susfs_uname.c", "#include \"susfs_kprobe.h\"", "#include \"susfs_kprobe.h\"\n#include <linux/rwsem.h>\n#include \"symbol_resolver.h\"")
 edit("susfs_uname.c",
-     "struct pt_regs *user = (struct pt_regs *)regs->regs[0];",
-     "struct pt_regs *user = (struct pt_regs *)susfs_karg(regs, 0);")
+     """struct uname_args {
+    struct new_utsname __user *name;
+};
+
+static int kr_newuname_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct uname_args *a = (struct uname_args *)ri->data;
+    struct pt_regs *user = (struct pt_regs *)regs->regs[0];
+
+    /* this GKI kernel does NOT auto-adjust syscall-wrapper probe regs:
+     * regs->regs[0] is the struct pt_regs* argument, not the user arg */
+    if (!user)
+        return 1;   /* no return handler: ri->data would be left stale */
+
+    a->name = (struct new_utsname __user *)user->regs[0];
+    return 0;
+}
+
+static int kr_newuname_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct uname_args *a = (struct uname_args *)ri->data;
+
+    if (regs_return_value(regs) != 0)
+        return 0;
+    if (!uname_spoof_enabled || !a->name)
+        return 0;
+
+    if (copy_to_user((char __user *)a->name + offsetof(struct new_utsname, release),
+                     fake_release, SUSFS_UNAME_LEN))
+        return 0;
+    if (copy_to_user((char __user *)a->name + offsetof(struct new_utsname, version),
+                     fake_version, SUSFS_UNAME_LEN))
+        return 0;
+    return 0;
+}
+
+static struct kretprobe krp = {
+    .kp.symbol_name = "__arm64_sys_newuname",
+    .entry_handler = kr_newuname_entry,
+    .handler = kr_newuname_ret,
+    .data_size = sizeof(struct uname_args),
+    .maxactive = 32,
+};""",
+     """static struct uts_namespace *susfs_init_uts_ns;
+static struct rw_semaphore *susfs_uts_sem;
+static char orig_release[SUSFS_UNAME_LEN];
+static char orig_version[SUSFS_UNAME_LEN];
+static bool orig_valid;
+
+static int uname_apply_ns(const char *rel, const char *ver)
+{
+    if (!susfs_init_uts_ns || !susfs_uts_sem)
+        return -ENOENT;
+    down_write(susfs_uts_sem);
+    if (rel && rel[0])
+        strscpy_pad(susfs_init_uts_ns->name.release, rel, SUSFS_UNAME_LEN);
+    if (ver && ver[0])
+        strscpy_pad(susfs_init_uts_ns->name.version, ver, SUSFS_UNAME_LEN);
+    up_write(susfs_uts_sem);
+    return 0;
+}""")
 edit("susfs_uname.c",
-     "a->name = (struct new_utsname __user *)user->regs[0];",
-     "a->name = (struct new_utsname __user *)susfs_sys_arg(user, 0);")
+     "static int uname_register(void)\n{\n    int rc;",
+     "static int uname_register(void)\n{")
 edit("susfs_uname.c",
-     ".kp.symbol_name = \"__arm64_sys_newuname\",",
-     ".kp.symbol_name = \"__x64_sys_newuname\",")
+     """    rc = register_kretprobe(&krp);
+    if (rc) {
+        /* CMD_SUSFS_SET_UNAME can be sent again after a failure, and the address the kernel
+         * resolved is already in the struct: without this the retry is refused with -EINVAL
+         * and the spoof can never be turned on - see susfs_kprobe.h.  Safe under the lock. */
+        susfs_krp_forget_addr(&krp);
+        mutex_unlock(&uname_ctl_lock);
+        return rc;
+    }
+    uname_registered = true;""",
+     """    if (!susfs_init_uts_ns || !susfs_uts_sem) {
+        mutex_unlock(&uname_ctl_lock);
+        return -ENOENT;
+    }
+    uname_registered = true;""")
+edit("susfs_uname.c",
+     """    unregister_kretprobe(&krp);
+    susfs_krp_forget_addr(&krp);
+    uname_registered = false;""",
+     """    if (orig_valid)
+        (void)uname_apply_ns(orig_release, orig_version);
+    uname_registered = false;""")
+edit("susfs_uname.c",
+     """    if (uname_spoof_enabled && fake_release[0] && fake_version[0]) {
+        int rc = uname_register();
+
+        if (rc)
+            pr_warn("register_kretprobe(newuname) failed %d\\n", rc);
+    } else {
+        SUSFS_LOGI("uname spoof: disabled (enable via CMD_SUSFS_SET_UNAME)\\n");
+    }""",
+     """    BUILD_BUG_ON(offsetof(struct uts_namespace, name) != 0);
+    susfs_init_uts_ns = (struct uts_namespace *)find_kernel_symbol_exact("init_uts_ns");
+    susfs_uts_sem = (struct rw_semaphore *)find_kernel_symbol_exact("uts_sem");
+    if (susfs_init_uts_ns && susfs_uts_sem) {
+        strscpy_pad(orig_release, susfs_init_uts_ns->name.release, sizeof(orig_release));
+        strscpy_pad(orig_version, susfs_init_uts_ns->name.version, sizeof(orig_version));
+        orig_valid = true;
+    } else {
+        pr_warn("susfs_uname: init_uts_ns or uts_sem unresolved\\n");
+    }
+    if (uname_spoof_enabled && (fake_release[0] || fake_version[0])) {
+        int rc = uname_register();
+
+        if (!rc)
+            rc = uname_apply_ns(fake_release, fake_version);
+        if (rc)
+            pr_warn("susfs_uname init apply failed %d\\n", rc);
+    } else {
+        SUSFS_LOGI("uname spoof: ready (disabled until CMD_SUSFS_SET_UNAME)\\n");
+    }""")
+edit("susfs_uname.c",
+     """    if (!strcmp(info.release, "default"))
+        strscpy_pad(fake_release, utsname()->release, sizeof(fake_release));
+    else
+        strscpy_pad(fake_release, info.release, sizeof(fake_release));
+    if (!strcmp(info.version, "default"))
+        strscpy_pad(fake_version, utsname()->version, sizeof(fake_version));
+    else
+        strscpy_pad(fake_version, info.version, sizeof(fake_version));
+
+    uname_spoof_enabled = true;
+    rc = uname_register();
+    if (rc) {
+        info.err = rc;
+        goto out;
+    }""",
+     """    if (!orig_valid) {
+        info.err = -ENOENT;
+        goto out;
+    }
+    if (!strcmp(info.release, "default"))
+        strscpy_pad(fake_release, orig_release, sizeof(fake_release));
+    else
+        strscpy_pad(fake_release, info.release, sizeof(fake_release));
+    if (!strcmp(info.version, "default"))
+        strscpy_pad(fake_version, orig_version, sizeof(fake_version));
+    else
+        strscpy_pad(fake_version, info.version, sizeof(fake_version));
+
+    uname_spoof_enabled = true;
+    rc = uname_register();
+    if (!rc)
+        rc = uname_apply_ns(fake_release, fake_version);
+    if (rc) {
+        info.err = rc;
+        goto out;
+    }""")
 
 # 13. sus_dirent.c
 edit("sus_dirent.c", "#include \"symbol_resolver.h\"", "#include \"symbol_resolver.h\"\n#include \"susfs_regs.h\"")

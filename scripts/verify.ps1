@@ -68,6 +68,14 @@ runcon u:r:untrusted_app:s0:c512,c768 /data/adb/ksu/bin/busybox setuidgid 10123 
       echo "FAIL: framework socket exposed in /proc/net/unix"
       exit 1
   fi
+  SC_MODE="$(grep "^Seccomp:" /proc/self/status | cut -f2)"
+  SC_FILT="$(grep "^Seccomp_filters:" /proc/self/status | cut -f2)"
+  NNP_VAL="$(grep "^NoNewPrivs:" /proc/self/status | cut -f2)"
+  if [ "$SC_MODE" != "2" ] || [ "$SC_FILT" != "1" ] || [ "$NNP_VAL" != "1" ]; then
+      echo "FAIL: unexpected app Seccomp/NoNewPrivs (Seccomp=$SC_MODE filters=$SC_FILT NoNewPrivs=$NNP_VAL)"
+      exit 1
+  fi
+  echo "APP_SECCOMP=OK"
   echo "APP_PROC_NET_UNIX=OK"
   echo "APP_PATHS_HIDDEN=OK"
 '

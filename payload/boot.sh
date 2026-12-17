@@ -50,9 +50,11 @@ chmod 0755 /data/adb/modules/*/*.sh 2>/dev/null || true
 /data/adb/ksud post-fs-data || true
 setprop sys.ksu_emulator.ready 1
 echo "KernelSU-Next + SUSFS post-fs-data done (starting detached services watcher)"
-/system/bin/setsid /system/bin/sh -c '
+rm -f /data/adb/ksu-emulator/.svc_detached
+/system/bin/setsid -w /system/bin/sh -c '
     echo $$ >/sys/fs/cgroup/cgroup.procs 2>/dev/null || true
-    exec >>/data/adb/ksu-emulator/boot.log 2>&1
+    : >/data/adb/ksu-emulator/.svc_detached
+    exec </dev/null >>/data/adb/ksu-emulator/boot.log 2>&1
     /data/adb/ksud services || true
     echo "services done"
     j=0
@@ -67,4 +69,9 @@ echo "KernelSU-Next + SUSFS post-fs-data done (starting detached services watche
     done
 ' </dev/null >/dev/null 2>&1 &
 bg_pid=$!
-echo "$bg_pid" >/sys/fs/cgroup/cgroup.procs 2>/dev/null || true
+k=0
+while [ ! -f /data/adb/ksu-emulator/.svc_detached ] && [ "$k" -lt 50 ]; do
+    echo "$bg_pid" >/sys/fs/cgroup/cgroup.procs 2>/dev/null || true
+    k=$((k + 1))
+    sleep 0.1
+done
