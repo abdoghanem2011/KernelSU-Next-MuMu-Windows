@@ -14,7 +14,8 @@ CONFIG_GZ="${CONFIG_GZ:-}"
 KSUN_TAG="v3.4.2"
 SUSFS_LKM_COMMIT="761b93083afd846858257221453bf306465042a3"
 SUSFS_BINS_COMMIT="14b577368caf43c84577918f5d8ba6cae56c8d63"
-KERNEL_TAR_URL="https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.1.90.tar.xz"
+KERNEL_TAG="android14-6.1-2024-08_r1"
+KERNEL_TAR_URL="https://android.googlesource.com/kernel/common/+archive/refs/tags/${KERNEL_TAG}.tar.gz"
 
 usage() {
     echo "Usage: $0 --stock-kernel <sda3_kernel> --config-gz <config.gz> [--work-dir <dir>] [--out-dir <dir>]"
@@ -48,7 +49,7 @@ fetch() {
 fetch "KernelSU-Next-${KSUN_TAG}.tar.gz" "https://codeload.github.com/KernelSU-Next/KernelSU-Next/tar.gz/refs/tags/${KSUN_TAG}"
 fetch "KernelSU_Next_${KSUN_TAG}_33355-release.apk" "https://github.com/KernelSU-Next/KernelSU-Next/releases/download/${KSUN_TAG}/KernelSU_Next_${KSUN_TAG}_33355-release.apk"
 fetch "ksud-x86_64-linux-android" "https://github.com/KernelSU-Next/KernelSU-Next/releases/download/${KSUN_TAG}/ksud-x86_64-linux-android"
-fetch "linux-6.1.90.tar.xz" "$KERNEL_TAR_URL"
+fetch "${KERNEL_TAG}.tar.gz" "$KERNEL_TAR_URL"
 
 if [[ ! -d "$WORK_DIR/susfs4ksu-for-lkm" ]]; then
     git clone --no-checkout https://github.com/inforcqb/susfs4ksu-for-lkm.git "$WORK_DIR/susfs4ksu-for-lkm"
@@ -74,15 +75,16 @@ python3 "$REPO_ROOT/scripts/kernel/extract_vmlinux_meta.py" \
 python3 "$REPO_ROOT/scripts/make_kernel_patch.py" \
     "$STOCK_KERNEL" "$OUT_DIR/kernel.patched" "$OUT_DIR/kernel.kpatch"
 
-echo "[2/5] Preparing Linux 6.1.90 x86_64 module build tree..."
-KDIR="$WORK_DIR/linux-6.1.90"
+echo "[2/5] Preparing Android 14-6.1 GKI x86_64 module build tree..."
+KDIR="$WORK_DIR/android14-6.1"
 if [[ ! -f "$KDIR/.prepared_mumu" ]]; then
-    rm -rf "$KDIR"
-    tar -xf "$DL_DIR/linux-6.1.90.tar.xz" -C "$WORK_DIR"
+    rm -rf "$KDIR" && mkdir -p "$KDIR"
+    tar -xzf "$DL_DIR/${KERNEL_TAG}.tar.gz" -C "$KDIR" --strip-components=1
     zcat "$CONFIG_GZ" > "$KDIR/.config"
     sed -i 's/CONFIG_CC_IS_CLANG=y/# CONFIG_CC_IS_CLANG is not set/' "$KDIR/.config" || true
     make -C "$KDIR" ARCH=x86_64 olddefconfig
     make -C "$KDIR" ARCH=x86_64 modules_prepare -j"$(nproc)"
+    "$KDIR/scripts/selinux/genheaders/genheaders" "$KDIR/security/selinux/flask.h" "$KDIR/security/selinux/av_permissions.h"
     touch "$KDIR/.prepared_mumu"
 fi
 cp "$WORK_DIR/Module.symvers" "$KDIR/Module.symvers"

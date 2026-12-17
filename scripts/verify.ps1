@@ -64,6 +64,11 @@ runcon u:r:untrusted_app:s0:c512,c768 /data/adb/ksu/bin/busybox setuidgid 10123 
       echo "FAIL: /system overlay or rw exposed in /proc/mounts"
       exit 1
   fi
+  if grep -qE "/data/adb/|\.teesim-ctl|rezygisk|zygisk|lsposed|@lspd|trickystore|shamiko|magisk|riru" /proc/net/unix; then
+      echo "FAIL: framework socket exposed in /proc/net/unix"
+      exit 1
+  fi
+  echo "APP_PROC_NET_UNIX=OK"
   echo "APP_PATHS_HIDDEN=OK"
 '
 echo "ALL_CHECKS_PASSED"

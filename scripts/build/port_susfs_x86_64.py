@@ -96,7 +96,7 @@ for line in mk.splitlines():
         line = line.replace("susfs_main.o", "susfs_main.o mumu_overlay.o")
     if "ccflags-y += -I$(srctree)/fs" in line:
         new_mk_lines.append(line)
-        new_mk_lines.append("ccflags-y += -I$(srctree)/security/selinux/include -I/root/ksu_build/android14-6.1/security/selinux")
+        new_mk_lines.append("ccflags-y += -I$(srctree)/security/selinux/include -I$(srctree)/security/selinux -I$(objtree)/security/selinux")
         continue
     new_mk_lines.append(line)
 (ROOT / "Makefile").write_text("\n".join(new_mk_lines) + "\n")
@@ -459,7 +459,7 @@ static const struct super_operations *ovl_super_ops;
 static const struct file_operations *ovl_dir_ops;
 static const struct inode_operations *ovl_inode_ops[4];
 static unsigned int patched_inodes;
-static bool patched_statfs, patched_iterate, flags_armed, mounts_armed, mountinfo_armed;
+static bool patched_statfs, patched_iterate, flags_armed, mounts_armed, mountinfo_armed, unix_armed;
 
 static bool overlay_filter(void)
 {
@@ -592,6 +592,55 @@ static int __nocfi overlay_seq_entry(struct kretprobe_instance *ri, struct pt_re
 \treturn 0;
 }
 
+static int __nocfi proc_unix_seq_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+\tstruct overlay_seq_call *call = (void *)ri->data;
+\tstruct seq_file *m = (struct seq_file *)susfs_karg(regs, 0);
+
+\tcall->m = NULL;
+\tif (!susfs_is_current_proc_umounted_app() || !m)
+\t\treturn 1;
+\tcall->m = m;
+\tcall->prev_count = m->count;
+\treturn 0;
+}
+
+static bool unix_socket_line_hidden(const char *p, size_t len)
+{
+\tstatic const char *const needles[] = {
+\t\t"/data/adb/",
+\t\t".teesim-ctl",
+\t\t"rezygisk",
+\t\t"zygisk",
+\t\t"lsposed",
+\t\t"@lspd",
+\t\t"trickystore",
+\t\t"shamiko",
+\t\t"magisk",
+\t\t"riru",
+\t};
+\tsize_t i;
+
+\tfor (i = 0; i < ARRAY_SIZE(needles); i++) {
+\t\tif (strnstr(p, needles[i], len))
+\t\t\treturn true;
+\t}
+\treturn false;
+}
+
+static int proc_unix_seq_return(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+\tstruct overlay_seq_call *call = (void *)ri->data;
+\tstruct seq_file *m = call->m;
+
+\tif (!m || regs_return_value(regs) != 0 || !m->buf ||
+\t    m->count <= call->prev_count || m->count >= m->size)
+\t\treturn 0;
+\tif (unix_socket_line_hidden(m->buf + call->prev_count, m->count - call->prev_count))
+\t\tm->count = call->prev_count;
+\treturn 0;
+}
+
 static int overlay_vfsmnt_return(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 \tstatic const char rep[] = "/dev/block/sda6 /system ext4 ro,seclabel,noatime 0 0\\n";
@@ -657,8 +706,21 @@ static struct kretprobe overlay_mountinfo_probe = {
 \t.maxactive = 64,
 };
 
+static struct kretprobe proc_unix_probe = {
+\t.kp.symbol_name = "unix_seq_show",
+\t.entry_handler = proc_unix_seq_entry,
+\t.handler = proc_unix_seq_return,
+\t.data_size = sizeof(struct overlay_seq_call),
+\t.maxactive = 64,
+};
+
 void mumu_overlay_exit(void)
 {
+\tif (unix_armed) {
+\t\tunregister_kretprobe(&proc_unix_probe);
+\t\tsusfs_krp_forget_addr(&proc_unix_probe);
+\t\tunix_armed = false;
+\t}
 \tif (mountinfo_armed) {
 \t\tunregister_kretprobe(&overlay_mountinfo_probe);
 \t\tsusfs_krp_forget_addr(&overlay_mountinfo_probe);
@@ -748,8 +810,12 @@ int mumu_overlay_init(void)
 \t\tmountinfo_armed = true;
 \telse
 \t\tsusfs_krp_forget_addr(&overlay_mountinfo_probe);
-\tSUSFS_LOGI("mumu_overlay: armed (/system overlay -> lower ext4 view for non-su apps, mounts=%d mountinfo=%d)\\n",
-\t\t   mounts_armed, mountinfo_armed);
+\tif (register_kretprobe(&proc_unix_probe) == 0)
+\t\tunix_armed = true;
+\telse
+\t\tsusfs_krp_forget_addr(&proc_unix_probe);
+\tSUSFS_LOGI("mumu_overlay: armed (/system overlay -> lower ext4 view for non-su apps, mounts=%d mountinfo=%d unix=%d)\\n",
+\t\t   mounts_armed, mountinfo_armed, unix_armed);
 \treturn 0;
 fail:
 \tmumu_overlay_exit();

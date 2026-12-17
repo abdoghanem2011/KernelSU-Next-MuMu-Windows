@@ -61,10 +61,7 @@ def extract_symvers(vml: bytes, secs, by_name) -> str:
             name = read_cstr(e_va + 4 + name_rel)
             ns = read_cstr(e_va + 8 + ns_rel) if ns_rel else ""
             crc = struct.unpack_from("<I", vml, crc_sec[4] + i * 4)[0]
-            line = f"0x{crc:08x}\t{name}\tvmlinux\t{export_type}"
-            if ns:
-                line += f"\t{ns}"
-            lines.append(line + "\n")
+            lines.append(f"0x{crc:08x}\t{name}\tvmlinux\t{export_type}\t{ns}\n")
     return "".join(lines)
 
 

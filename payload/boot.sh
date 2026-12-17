@@ -49,8 +49,9 @@ chmod 0755 /data/adb/modules/*/*.sh 2>/dev/null || true
 /data/adb/ksud debug version || true
 /data/adb/ksud post-fs-data || true
 setprop sys.ksu_emulator.ready 1
-echo "KernelSU-Next + SUSFS post-fs-data done (starting background services watcher)"
-(
+echo "KernelSU-Next + SUSFS post-fs-data done (starting detached services watcher)"
+/system/bin/setsid /system/bin/sh -c '
+    echo $$ >/sys/fs/cgroup/cgroup.procs 2>/dev/null || true
     exec >>/data/adb/ksu-emulator/boot.log 2>&1
     /data/adb/ksud services || true
     echo "services done"
@@ -64,4 +65,6 @@ echo "KernelSU-Next + SUSFS post-fs-data done (starting background services watc
         j=$((j + 1))
         sleep 1
     done
-) >/dev/null 2>&1 &
+' </dev/null >/dev/null 2>&1 &
+bg_pid=$!
+echo "$bg_pid" >/sys/fs/cgroup/cgroup.procs 2>/dev/null || true
