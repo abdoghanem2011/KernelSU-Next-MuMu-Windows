@@ -74,6 +74,7 @@ Maintainers or users updating to a new MuMuPlayer kernel release can build every
 ## Notes & Compatibility
 
 - **Key Attestation / TrickyStore:** MuMu's stock Keymaster 4.1 HAL reports software-backed `SecurityLevel`, causing TrickyStore / TrickyStoreOSS to report `teeBroken=false` and fall back to broken hardware mode (`0000...` vbmeta digest mismatch) unless leaf-cert generation (`!`) is explicitly requested. Add `!` after target package names in `/data/adb/tricky_store/target.txt` (for example `com.example.app!`).
+- **MuMu Drag-and-Drop / Built-in APK Installer (`error -2`):** MuMu's host installer invokes `su` from `system_server` (`uid=1000`) to mount dynamic shared folders (`new.mount.nemusf`). `install.ps1` automatically grants `Android System` (`android`, `uid=1000`) a KernelSU-Next root profile once on install (when not already customized) so drag-and-drop APK installs keep working; if you installed with `-NoReboot`, grant **Android System** (`Show system apps`) in KernelSU Next Manager or re-run `ksud profile set` manually.
 
 ## License
 

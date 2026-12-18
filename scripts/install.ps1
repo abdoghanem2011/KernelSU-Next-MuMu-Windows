@@ -164,6 +164,13 @@ sync
     if (-not $NoReboot) {
         Write-Host "[5/5] Cold restarting instance $Instance and waiting for KernelSU-Next + SUSFS..."
         Restart-MuMuInstanceAndWait -Adb $Adb -Device $Dev -Instance $Instance
+        # MuMu's drag-and-drop / built-in APK installer runs `su` from system_server (uid 1000) to mount dynamic shared folders.
+        Invoke-AdbRootScript -Adb $Adb -Device $Dev -Script @'
+set -eu
+if [ -x /data/adb/ksud ] && ! /data/adb/ksud profile get android 2>/dev/null | grep -q '"stored": true'; then
+    printf '{"key":"android","uid":1000,"allow_su":true,"root":{"use_default":true,"uid":0,"gid":0,"groups":[],"capabilities":[],"selinux_domain":"u:r:su:s0","namespace":"global","flags":[]}}\n' | /data/adb/ksud profile set - >/dev/null
+fi
+'@ | Out-Null
         Write-Host "Installation complete. Run .\scripts\verify.ps1 to verify."
     } else {
         Write-Host "[5/5] Staged successfully (-NoReboot specified). Restart VM before use."
