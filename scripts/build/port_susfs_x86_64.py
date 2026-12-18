@@ -484,17 +484,30 @@ static int __nocfi mumu_overlay_getattr(struct user_namespace *mnt_userns, const
 \t\t\t\t\tstruct kstat *stat, u32 request_mask, unsigned int flags)
 {
 \tstruct path lower = {};
-\tconst struct cred *saved;
 \tint rc;
 
-\tif (overlay_filter())
-\t\tovl_lower_fn(path->dentry, &lower);
-\tif (!lower.dentry || !lower.mnt)
+\tif (!READ_ONCE(overlay_hide))
 \t\treturn orig_ovl_getattr(mnt_userns, path, stat, request_mask, flags);
-\tsaved = ovl_creds_fn(path->dentry->d_sb);
-\trc = ovl_real_getattr(&lower, stat, request_mask, flags);
-\tif (saved)
-\t\trevert_creds(saved);
+
+\tif (susfs_is_current_proc_umounted_app()) {
+\t\tconst struct cred *saved;
+
+\t\tovl_lower_fn(path->dentry, &lower);
+\t\tif (!lower.dentry || !lower.mnt)
+\t\t\treturn orig_ovl_getattr(mnt_userns, path, stat, request_mask, flags);
+\t\tsaved = ovl_creds_fn(path->dentry->d_sb);
+\t\trc = ovl_real_getattr(&lower, stat, request_mask, flags);
+\t\tif (saved)
+\t\t\trevert_creds(saved);
+\t\treturn rc;
+\t}
+
+\trc = orig_ovl_getattr(mnt_userns, path, stat, request_mask, flags);
+\tif (rc == 0) {
+\t\tovl_lower_fn(path->dentry, &lower);
+\t\tif (lower.dentry && lower.dentry->d_sb)
+\t\t\tstat->dev = lower.dentry->d_sb->s_dev;
+\t}
 \treturn rc;
 }
 
@@ -1453,10 +1466,23 @@ edit("sus_dirent.c",
 \tbuf.ctx.pos = 0;
 \tbuf.current_dir = (void __user *)susfs_sys_arg(regs, 1);""")
 
-# 14. susfs.h + sus_path.c (IA32 compat getdents numbers)
+# 14. susfs.h + sus_path.c (IA32 compat getdents numbers & overlayfs inode collision guard)
 edit("susfs.h",
      "#define SUS_NR_GETDENTS64_COMPAT 217\n#define SUS_NR_GETDENTS_COMPAT   141",
      "#ifdef __x86_64__\n#define SUS_NR_GETDENTS64_COMPAT 220\n#define SUS_NR_GETDENTS_COMPAT   141\n#else\n#define SUS_NR_GETDENTS64_COMPAT 217\n#define SUS_NR_GETDENTS_COMPAT   141\n#endif")
+edit("sus_path.c",
+     """            if (e->dev == dev) {
+                hit = true;
+                identity = true;
+            }""",
+     """            if (e->dev == dev &&
+                (!e->inode || ((e->inode->i_mode & S_IFMT) == (inode->i_mode & S_IFMT) &&
+                               !(inode->i_sb && inode->i_sb == e->inode->i_sb &&
+                                 strcmp(inode->i_sb->s_type->name, "overlay") == 0 &&
+                                 !inode_unhashed(e->inode))))) {
+                hit = true;
+                identity = true;
+            }""")
 
 # 15. susfs_opath.c + susfs_or_entry.h + susfs_or_entry.c
 edit("susfs_opath.c", "#include \"susfs_fp_hook.h\"", "#include \"susfs_fp_hook.h\"\n#include \"susfs_regs.h\"")
